@@ -19,7 +19,7 @@ import kotlin.math.sin
  * Unifies Computer Vision (YOLO/COCO bounding box overlays) and Audio/Speech Analytics
  * (dual-channel waveforms, frequency spectrograms, and timestamped Whisper transcriptions).
  */
-class MultimodalStudioPanel : JPanel(BorderLayout()) {
+class MultimodalStudioPanel : JPanel(BorderLayout()), com.intellij.openapi.Disposable {
 
     // Vision Studio components
     private val visionCanvas = VisionAnnotationCanvas()
@@ -35,6 +35,7 @@ class MultimodalStudioPanel : JPanel(BorderLayout()) {
     private val playButton = JButton("▶ Play Audio")
     private var isPlaying = false
     private var playbackTimer: Timer? = null
+    private var activeAudioClip: javax.sound.sampled.Clip? = null
 
     init {
         val tabbedPane = JTabbedPane()
@@ -53,8 +54,13 @@ class MultimodalStudioPanel : JPanel(BorderLayout()) {
         }
 
         val leftHeader = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply { isOpaque = false }
-        leftHeader.add(JBLabel("<b>Scene:</b>"))
+        leftHeader.add(JBLabel("<html><b>Scene:</b></html>"))
         leftHeader.add(visionSceneCombo)
+        val importImgBtn = JButton("🖼 Load Image...").apply {
+            isFocusPainted = false
+            addActionListener { importVisionImage() }
+        }
+        leftHeader.add(importImgBtn)
 
         val rightHeader = JPanel(FlowLayout(FlowLayout.RIGHT, 6, 0)).apply { isOpaque = false }
         val exportYoloBtn = JButton("📋 Export YOLO Labels").apply {
@@ -81,7 +87,7 @@ class MultimodalStudioPanel : JPanel(BorderLayout()) {
 
         val sidebar = JPanel(BorderLayout(4, 4)).apply {
             border = EmptyBorder(6, 6, 6, 6)
-            add(JBLabel("<b>Detected Objects / Annotations:</b>"), BorderLayout.NORTH)
+            add(JBLabel("<html><b>Detected Objects / Annotations:</b></html>"), BorderLayout.NORTH)
             add(JBScrollPane(visionTable), BorderLayout.CENTER)
         }
         split.rightComponent = sidebar
@@ -121,8 +127,13 @@ class MultimodalStudioPanel : JPanel(BorderLayout()) {
         }
 
         val leftHeader = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply { isOpaque = false }
-        leftHeader.add(JBLabel("<b>Audio Source:</b>"))
+        leftHeader.add(JBLabel("<html><b>Audio Source:</b></html>"))
         leftHeader.add(audioSampleCombo)
+        val importWavBtn = JButton("🎵 Load WAV...").apply {
+            isFocusPainted = false
+            addActionListener { importWavAudio() }
+        }
+        leftHeader.add(importWavBtn)
         leftHeader.add(playButton.apply {
             isFocusPainted = false
             addActionListener { togglePlay() }
@@ -144,12 +155,81 @@ class MultimodalStudioPanel : JPanel(BorderLayout()) {
         // Listeners
         audioSampleCombo.addActionListener {
             val idx = audioSampleCombo.selectedIndex.coerceIn(0, audioSamples.size - 1)
+            activeAudioClip?.stop()
+            activeAudioClip?.close()
+            activeAudioClip = null
             audioCanvas.audioData = audioSamples[idx]
             pauseAudio()
         }
 
         audioCanvas.audioData = audioSamples.first()
         return panel
+    }
+
+    private fun importVisionImage() {
+        val chooser = JFileChooser().apply { dialogTitle = "Load Image for Vision Annotation" }
+        if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+            runCatching {
+                val img = javax.imageio.ImageIO.read(chooser.selectedFile)
+                if (img != null) {
+                    visionCanvas.backgroundImage = img
+                    loadVisionScene(emptyList())
+                } else {
+                    Messages.showErrorDialog(this, "Unsupported image format.", "Import Image")
+                }
+            }
+        }
+    }
+
+    private fun importWavAudio() {
+        val chooser = JFileChooser().apply { dialogTitle = "Load PCM WAV Audio File" }
+        if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+            runCatching {
+                val file = chooser.selectedFile
+                javax.sound.sampled.AudioSystem.getAudioInputStream(file).use { ais ->
+                    val base = ais.format
+                    val targetFmt = javax.sound.sampled.AudioFormat(
+                        javax.sound.sampled.AudioFormat.Encoding.PCM_SIGNED,
+                        base.sampleRate.takeIf { it > 0f } ?: 44100f,
+                        16,
+                        base.channels.coerceAtLeast(1),
+                        base.channels.coerceAtLeast(1) * 2,
+                        base.sampleRate.takeIf { it > 0f } ?: 44100f,
+                        false
+                    )
+                    val pcmStream = if (base.encoding == javax.sound.sampled.AudioFormat.Encoding.PCM_SIGNED && base.sampleSizeInBits == 16 && !base.isBigEndian) ais else javax.sound.sampled.AudioSystem.getAudioInputStream(targetFmt, ais)
+                    val pcmBytes = pcmStream.readAllBytes()
+                    val channels = targetFmt.channels.coerceAtLeast(1)
+                    val totalFrames = pcmBytes.size / (channels * 2)
+                    val durationSec = totalFrames.toDouble() / targetFmt.sampleRate
+                    val maxBars = 1200
+                    val step = maxOf(1, totalFrames / maxBars)
+                    val count = totalFrames / step
+                    val chL = FloatArray(count.coerceAtLeast(1))
+                    val chR = FloatArray(count.coerceAtLeast(1))
+                    for (i in 0 until count) {
+                        val bytePos = i * step * channels * 2
+                        val sL = (((pcmBytes[bytePos + 1].toInt()) shl 8) or (pcmBytes[bytePos].toInt() and 0xFF)).toFloat() / 32768f
+                        val sR = if (channels > 1 && bytePos + 3 < pcmBytes.size) {
+                            (((pcmBytes[bytePos + 3].toInt()) shl 8) or (pcmBytes[bytePos + 2].toInt() and 0xFF)).toFloat() / 32768f
+                        } else sL
+                        chL[i] = sL
+                        chR[i] = sR
+                    }
+                    activeAudioClip?.stop()
+                    activeAudioClip?.close()
+                    activeAudioClip = runCatching {
+                        javax.sound.sampled.AudioSystem.getClip().apply {
+                            open(javax.sound.sampled.AudioSystem.getAudioInputStream(file))
+                        }
+                    }.getOrNull()
+                    pauseAudio()
+                    audioCanvas.audioData = AudioWaveformData(file.name, targetFmt.sampleRate.toInt(), durationSec.coerceAtLeast(0.1), chL, chR, emptyList())
+                }
+            }.onFailure { ex ->
+                Messages.showErrorDialog(this, "Failed loading WAV audio: ${ex.message}", "Audio Import")
+            }
+        }
     }
 
     private fun togglePlay() {
@@ -165,11 +245,21 @@ class MultimodalStudioPanel : JPanel(BorderLayout()) {
         playButton.text = "⏸ Pause Audio"
         val totalSec = audioCanvas.audioData?.durationSeconds ?: 10.0
 
+        activeAudioClip?.let { c ->
+            if (c.isOpen) {
+                c.microsecondPosition = (audioCanvas.playbackPositionSeconds * 1_000_000L).toLong()
+                c.start()
+            }
+        }
+
         playbackTimer?.stop()
         playbackTimer = Timer(50) {
-            var curr = audioCanvas.playbackPositionSeconds + 0.05
+            val clipPosSec = activeAudioClip?.let { if (it.isOpen) it.microsecondPosition / 1_000_000.0 else null }
+            var curr = clipPosSec ?: (audioCanvas.playbackPositionSeconds + 0.05)
             if (curr >= totalSec) {
                 curr = 0.0
+                activeAudioClip?.stop()
+                activeAudioClip?.microsecondPosition = 0L
                 pauseAudio()
             }
             audioCanvas.playbackPositionSeconds = curr
@@ -180,6 +270,7 @@ class MultimodalStudioPanel : JPanel(BorderLayout()) {
     private fun pauseAudio() {
         isPlaying = false
         playButton.text = "▶ Play Audio"
+        activeAudioClip?.stop()
         playbackTimer?.stop()
     }
 
@@ -196,29 +287,35 @@ class MultimodalStudioPanel : JPanel(BorderLayout()) {
 
     private fun exportCoco() {
         val boxes = visionCanvas.boundingBoxes
-        val sb = StringBuilder()
-        sb.append("{\n  \"annotations\": [\n")
-        for ((idx, b) in boxes.withIndex()) {
-            sb.append(String.format("    {\"id\": %d, \"category\": \"%s\", \"bbox\": [%.4f, %.4f, %.4f, %.4f], \"score\": %.4f}%s\n",
-                idx + 1, b.label, b.xMin, b.yMin, b.width, b.height, b.confidence, if (idx == boxes.size - 1) "" else ","))
+        val annotations = boxes.mapIndexed { idx, b ->
+            mapOf(
+                "id" to idx + 1,
+                "category" to b.label,
+                "bbox" to listOf(b.xMin, b.yMin, b.width, b.height),
+                "score" to b.confidence
+            )
         }
-        sb.append("  ]\n}")
+        val json = com.google.gson.GsonBuilder().setPrettyPrinting().create()
+            .toJson(mapOf("annotations" to annotations))
         val clipboard = Toolkit.getDefaultToolkit().systemClipboard
-        clipboard.setContents(StringSelection(sb.toString()), null)
+        clipboard.setContents(StringSelection(json), null)
         Messages.showInfoMessage("COCO JSON format copied to clipboard!", "COCO JSON Exported")
     }
 
     private fun exportWhisper() {
         val cues = audioCanvas.audioData?.transcriptCues ?: emptyList()
-        val sb = StringBuilder()
-        sb.append("{\n  \"segments\": [\n")
-        for ((idx, c) in cues.withIndex()) {
-            sb.append(String.format("    {\"id\": %d, \"start\": %.2f, \"end\": %.2f, \"text\": \"%s\"}%s\n",
-                idx + 1, c.startTime, c.endTime, c.text, if (idx == cues.size - 1) "" else ","))
+        val segments = cues.mapIndexed { idx, c ->
+            mapOf(
+                "id" to idx + 1,
+                "start" to c.startTime,
+                "end" to c.endTime,
+                "text" to c.text
+            )
         }
-        sb.append("  ]\n}")
+        val json = com.google.gson.GsonBuilder().setPrettyPrinting().create()
+            .toJson(mapOf("segments" to segments))
         val clipboard = Toolkit.getDefaultToolkit().systemClipboard
-        clipboard.setContents(StringSelection(sb.toString()), null)
+        clipboard.setContents(StringSelection(json), null)
         Messages.showInfoMessage("Whisper ASR transcription JSON copied to clipboard!", "Whisper JSON Exported")
     }
 
@@ -272,5 +369,14 @@ class MultimodalStudioPanel : JPanel(BorderLayout()) {
             TranscriptCue(5.0, 8.5, "Acoustic baseline stable within nominal parameters.", "Telemetry Bot")
         )
         return AudioWaveformData("Industrial Turbine Acoustic Vibration", 48000, 10.0, chL, chR, cues)
+    }
+
+    override fun dispose() {
+        runCatching { playbackTimer?.stop() }
+        runCatching {
+            activeAudioClip?.stop()
+            activeAudioClip?.close()
+            activeAudioClip = null
+        }
     }
 }

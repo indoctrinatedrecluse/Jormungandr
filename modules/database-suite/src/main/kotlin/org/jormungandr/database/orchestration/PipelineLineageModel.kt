@@ -16,6 +16,7 @@
 
 package org.jormungandr.database.orchestration
 
+import com.google.gson.JsonParser
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 import java.io.File
@@ -142,6 +143,10 @@ object PipelineScanner {
         val baseDir = project.basePath?.let { File(it) }
 
         if (baseDir != null && baseDir.exists()) {
+            val manifest = File(baseDir, "target/manifest.json")
+            if (manifest.isFile) {
+                runCatching { scanDbtManifest(manifest, baseDir, graph) }
+            }
             scanDirectory(baseDir, graph)
         }
 
@@ -152,6 +157,54 @@ object PipelineScanner {
 
         graph.calculateLayers()
         return graph
+    }
+
+    private fun scanDbtManifest(manifestFile: File, baseDir: File, graph: PipelineGraph) {
+        val root = JsonParser.parseString(manifestFile.readText()).asJsonObject
+        val nodesObj = root.getAsJsonObject("nodes") ?: return
+        for ((uniqueId, el) in nodesObj.entrySet()) {
+            if (!el.isJsonObject) continue
+            val obj = el.asJsonObject
+            val resType = obj.get("resource_type")?.asString ?: continue
+            val name = obj.get("name")?.asString ?: continue
+            val nodeType = when (resType) {
+                "seed" -> PipelineNodeType.DBT_SEED
+                "snapshot" -> PipelineNodeType.DBT_SNAPSHOT
+                "model" -> PipelineNodeType.DBT_MODEL
+                else -> continue
+            }
+            val relPath = obj.get("original_file_path")?.asString
+            val filePath = relPath?.let { File(baseDir, it).absolutePath }
+            val mat = obj.getAsJsonObject("config")?.get("materialized")?.asString ?: "view"
+            val desc = obj.get("description")?.asString ?: "dbt $resType ($mat)"
+            val nodeId = "dbt.$name"
+            graph.addNode(
+                PipelineNode(
+                    id = nodeId,
+                    name = name,
+                    type = nodeType,
+                    filePath = filePath,
+                    materialization = mat,
+                    description = desc.ifBlank { "dbt $resType ($mat)" }
+                )
+            )
+            obj.getAsJsonObject("depends_on")?.getAsJsonArray("nodes")?.forEach { depEl ->
+                val depUnique = depEl.asString
+                val depParts = depUnique.split(".")
+                if (depParts.size >= 3 && depParts[0] == "source") {
+                    val srcId = "source.${depParts[2]}.${depParts.last()}"
+                    graph.addNode(PipelineNode(srcId, "${depParts[2]}.${depParts.last()}", PipelineNodeType.DBT_SOURCE, materialization = "source"))
+                    graph.addEdge(srcId, nodeId)
+                } else if (depParts.size >= 3) {
+                    val upName = depParts.last()
+                    val upId = "dbt.$upName"
+                    if (!graph.nodes.containsKey(upId)) {
+                        graph.addNode(PipelineNode(upId, upName, PipelineNodeType.DBT_MODEL, materialization = "view"))
+                    }
+                    graph.addEdge(upId, nodeId)
+                }
+            }
+        }
     }
 
     private fun scanDirectory(dir: File, graph: PipelineGraph, depth: Int = 0) {

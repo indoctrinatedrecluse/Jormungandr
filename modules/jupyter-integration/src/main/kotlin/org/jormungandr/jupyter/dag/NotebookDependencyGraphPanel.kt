@@ -129,14 +129,22 @@ class NotebookDependencyGraphPanel(
             statusBanner.text = "🟢 All outputs in sync (${currentGraph.cellAnalyses.size} code cells)"
             statusBanner.foreground = Color(16, 185, 129) // Green
         }
+        canvas.updatePreferredSize(currentGraph.cellAnalyses.size)
+        canvas.revalidate()
         canvas.repaint()
     }
 
     private inner class DagCanvas : JPanel() {
         private val nodeBounds = mutableMapOf<String, Rectangle>()
+        private val nodeWidth = 160
+        private val nodeHeight = 64
+        private val startX = 30
+        private val startY = 30
+        private val gapX = 60
+        private val gapY = 80
 
         init {
-            background = Color(255, 255, 255)
+            background = com.intellij.ui.JBColor(Color(255, 255, 255), Color(30, 34, 42))
             preferredSize = Dimension(600, 400)
 
             addMouseListener(object : MouseAdapter() {
@@ -153,6 +161,14 @@ class NotebookDependencyGraphPanel(
             })
         }
 
+        fun updatePreferredSize(nodeCount: Int) {
+            val cols = 3
+            val rows = ((nodeCount + cols - 1) / cols).coerceAtLeast(1)
+            val width = maxOf(600, startX * 2 + cols * nodeWidth + (cols - 1) * gapX)
+            val height = maxOf(400, startY * 2 + rows * nodeHeight + (rows - 1) * gapY)
+            preferredSize = Dimension(width, height)
+        }
+
         override fun paintComponent(g: Graphics) {
             super.paintComponent(g)
             val g2 = g as? Graphics2D ?: return
@@ -160,21 +176,13 @@ class NotebookDependencyGraphPanel(
 
             val analyses = currentGraph.cellAnalyses.values.toList()
             if (analyses.isEmpty()) {
-                g2.color = Color.GRAY
+                g2.color = com.intellij.ui.JBColor.GRAY
                 g2.font = Font("SansSerif", Font.ITALIC, 13)
                 g2.drawString("No code cells available to analyze.", 40, 60)
                 return
             }
 
             nodeBounds.clear()
-
-            // Calculate grid layout for DAG nodes
-            val nodeWidth = 160
-            val nodeHeight = 64
-            val startX = 30
-            val startY = 30
-            val gapX = 60
-            val gapY = 80
 
             val positions = mutableMapOf<String, Point>()
             analyses.forEachIndexed { i, a ->

@@ -42,7 +42,7 @@ private val LOG = logger<NotebookPanel>()
 class NotebookPanel(
     val project: Project,
     val virtualFile: VirtualFile
-) : JPanel(BorderLayout()) {
+) : JPanel(BorderLayout()), com.intellij.openapi.Disposable {
 
     private val themeManager: ThemeManager? = runCatching {
         ApplicationManager.getApplication()?.getService(ThemeManager::class.java)
@@ -396,21 +396,21 @@ class NotebookPanel(
         }
     }
 
-    fun runCell(comp: CellComponent) {
+    fun runCell(comp: CellComponent): Job {
         val cell = comp.cell
         if (cell.cellType == CellType.MARKDOWN) {
             comp.renderMarkdown()
             saveNotebook()
-            return
+            return Job().apply { complete() }
         }
-        if (cell.cellType != CellType.CODE) return
+        if (cell.cellType != CellType.CODE) return Job().apply { complete() }
 
         cell.isExecuting = true
         comp.updateExecutionDisplay()
         cell.clearOutputs()
         comp.renderOutputs()
 
-        panelScope.launch(Dispatchers.IO) {
+        return panelScope.launch(Dispatchers.IO) {
             val session = activeSession ?: kernelService.getOrCreateSession(virtualFile.path)
             activeSession = session
 
@@ -451,14 +451,11 @@ class NotebookPanel(
     }
 
     fun runAllCells() {
-        panelScope.launch(Dispatchers.IO) {
-            for (comp in cellComponents.toList()) {
+        val snapshot = cellComponents.toList()
+        panelScope.launch(Dispatchers.Main) {
+            for (comp in snapshot) {
                 if (comp.cell.cellType == CellType.CODE) {
-                    runCell(comp)
-                    // Wait until cell completes execution
-                    while (comp.cell.isExecuting) {
-                        delay(50)
-                    }
+                    runCell(comp).join()
                 }
             }
         }
@@ -467,12 +464,11 @@ class NotebookPanel(
     fun runAllAbove(comp: CellComponent) {
         val targetIdx = cellComponents.indexOf(comp)
         if (targetIdx <= 0) return
-        panelScope.launch(Dispatchers.IO) {
-            for (i in 0 until targetIdx) {
-                val c = cellComponents.getOrNull(i) ?: continue
+        val snapshot = cellComponents.subList(0, targetIdx).toList()
+        panelScope.launch(Dispatchers.Main) {
+            for (c in snapshot) {
                 if (c.cell.cellType == CellType.CODE) {
-                    runCell(c)
-                    while (c.cell.isExecuting) delay(50)
+                    runCell(c).join()
                 }
             }
         }
@@ -481,12 +477,11 @@ class NotebookPanel(
     fun runAllBelow(comp: CellComponent) {
         val targetIdx = cellComponents.indexOf(comp)
         if (targetIdx < 0 || targetIdx >= cellComponents.size - 1) return
-        panelScope.launch(Dispatchers.IO) {
-            for (i in targetIdx + 1 until cellComponents.size) {
-                val c = cellComponents.getOrNull(i) ?: continue
+        val snapshot = cellComponents.subList(targetIdx + 1, cellComponents.size).toList()
+        panelScope.launch(Dispatchers.Main) {
+            for (c in snapshot) {
                 if (c.cell.cellType == CellType.CODE) {
-                    runCell(c)
-                    while (c.cell.isExecuting) delay(50)
+                    runCell(c).join()
                 }
             }
         }
@@ -648,9 +643,11 @@ class NotebookPanel(
     fun saveNotebook() {
         panelScope.launch(Dispatchers.IO) {
             runCatching {
-                val json = NotebookFormat.writeNotebook(notebookModel)
-                ApplicationManager.getApplication().runWriteAction {
-                    virtualFile.setBinaryContent(json.toByteArray(Charsets.UTF_8))
+                val bytes = NotebookFormat.writeNotebook(notebookModel).toByteArray(Charsets.UTF_8)
+                withContext(Dispatchers.Main) {
+                    ApplicationManager.getApplication().runWriteAction {
+                        virtualFile.setBinaryContent(bytes)
+                    }
                 }
             }.onFailure { err ->
                 LOG.warn("Could not save notebook to ${virtualFile.name}: ${err.message}")
@@ -683,14 +680,12 @@ class NotebookPanel(
     }
 
     private fun runCellsById(cellIds: List<String>) {
-        panelScope.launch(Dispatchers.IO) {
+        val snapshot = cellComponents.toList()
+        panelScope.launch(Dispatchers.Main) {
             for (id in cellIds) {
-                val comp = cellComponents.firstOrNull { it.cell.id == id } ?: continue
+                val comp = snapshot.firstOrNull { it.cell.id == id } ?: continue
                 if (comp.cell.cellType == CellType.CODE) {
-                    runCell(comp)
-                    while (comp.cell.isExecuting) {
-                        delay(50)
-                    }
+                    runCell(comp).join()
                 }
             }
         }
@@ -819,7 +814,7 @@ class NotebookPanel(
         repaint()
     }
 
-    fun dispose() {
+    override fun dispose() {
         panelScope.cancel()
         cellComponents.forEach { it.dispose() }
         cellComponents.clear()

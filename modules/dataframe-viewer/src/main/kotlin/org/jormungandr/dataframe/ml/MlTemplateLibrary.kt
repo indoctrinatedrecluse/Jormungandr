@@ -37,8 +37,10 @@ object MlTemplateLibrary {
         testSplit: Double = 0.20,
         datasetSource: String = "dataset.csv"
     ): String {
-        val featuresListStr = featureNames.joinToString(", ") { "'$it'" }
-        val targetCol = targetName ?: "target"
+        val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
+        val featuresListStr = featureNames.joinToString(", ") { "'${escPy(it)}'" }
+        val targetCol = escPy(targetName ?: "target")
+        val safeDatasetSource = escPy(datasetSource)
 
         return when (templateType) {
             MlTemplateType.SKLEARN_REGRESSION -> """
@@ -53,7 +55,7 @@ from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 
 # 1. Load Dataset
-df = pd.read_csv('$datasetSource')
+df = pd.read_csv('$safeDatasetSource')
 features = [$featuresListStr]
 target = '$targetCol'
 
@@ -130,7 +132,7 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import classification_report, confusion_matrix, roc_auc_score, roc_curve
 
 # 1. Load Dataset
-df = pd.read_csv('$datasetSource')
+df = pd.read_csv('$safeDatasetSource')
 features = [$featuresListStr]
 target = '$targetCol'
 
@@ -195,7 +197,7 @@ from sklearn.metrics import mean_squared_error, accuracy_score
 import matplotlib.pyplot as plt
 
 # 1. Load Dataset
-df = pd.read_csv('$datasetSource')
+df = pd.read_csv('$safeDatasetSource')
 features = [$featuresListStr]
 target = '$targetCol'
 
@@ -245,7 +247,7 @@ from sklearn.preprocessing import StandardScaler
 import matplotlib.pyplot as plt
 
 # 1. Load & Standardize Dataset
-df = pd.read_csv('$datasetSource')
+df = pd.read_csv('$safeDatasetSource')
 features = [$featuresListStr]
 target = '$targetCol'
 
@@ -341,7 +343,7 @@ from sklearn.decomposition import PCA
 from sklearn.metrics import silhouette_score
 
 # 1. Load Dataset
-df = pd.read_csv('$datasetSource')
+df = pd.read_csv('$safeDatasetSource')
 features = [$featuresListStr]
 X = df[features].copy().fillna(df[features].mean())
 

@@ -38,8 +38,9 @@ import java.awt.datatransfer.UnsupportedFlavorException
 import java.awt.event.*
 import java.awt.image.BufferedImage
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import javax.imageio.ImageIO
 import javax.swing.*
 import javax.swing.border.CompoundBorder
@@ -52,7 +53,7 @@ import javax.swing.border.LineBorder
  * 2. Interactive Web & 3D visualizations (Plotly 3D scatter/mesh, Altair / Vega-Lite, Folium / Leaflet maps)
  *    rendered natively via Chromium ([WebPlotViewComponent]) with external browser preview.
  */
-class ScientificPlotsPanel : JPanel(BorderLayout()) {
+class ScientificPlotsPanel : JPanel(BorderLayout()), com.intellij.openapi.Disposable {
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val plotService = PlotManagerService.getInstance()
@@ -288,7 +289,7 @@ class ScientificPlotsPanel : JPanel(BorderLayout()) {
 
         if (activeStaticPlot != null) {
             val p = activeStaticPlot!!
-            val time = SimpleDateFormat("HH:mm:ss").format(Date(p.timestamp))
+            val time = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(p.timestamp))
             staticTitleLabel.text = "Plot ${idx + 1} of $count | ${p.source} (${p.width}×${p.height}) | $time"
         } else {
             staticTitleLabel.text = "No active plots"
@@ -355,7 +356,7 @@ class ScientificPlotsPanel : JPanel(BorderLayout()) {
                 font = font.deriveFont(Font.PLAIN, 11f)
                 foreground = Color(15, 23, 42)
             }
-            val time = SimpleDateFormat("HH:mm:ss").format(Date(plot.timestamp))
+            val time = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(plot.timestamp))
             val meta = JLabel("$time · ${plot.source}").apply {
                 font = font.deriveFont(Font.PLAIN, 9f)
                 foreground = Color(100, 116, 139)
@@ -513,12 +514,17 @@ class ScientificPlotsPanel : JPanel(BorderLayout()) {
             return image
         }
     }
+
+    override fun dispose() {
+        runCatching { scope.coroutineContext[kotlinx.coroutines.Job]?.cancel() }
+    }
 }
 
 class ScientificPlotsToolWindowFactory : ToolWindowFactory, DumbAware {
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
         val panel = ScientificPlotsPanel()
         val content = ContentFactory.getInstance().createContent(panel, "Scientific Plots", false)
+        content.setDisposer(panel)
         toolWindow.contentManager.addContent(content)
     }
 }

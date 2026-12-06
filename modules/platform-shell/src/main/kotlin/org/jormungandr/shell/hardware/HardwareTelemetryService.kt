@@ -162,46 +162,93 @@ object HardwareTelemetryService {
     private fun queryAmdRocm(): List<AcceleratorDevice> {
         val list = mutableListOf<AcceleratorDevice>()
         try {
-            val process = ProcessBuilder("rocm-smi", "--showmeminfo", "vram", "--csv")
+            val process = ProcessBuilder("rocm-smi", "--showmeminfo", "vram", "--showuse", "--showtemp", "--csv")
                 .redirectErrorStream(true)
                 .start()
+            val output = process.inputStream.bufferedReader().use { it.readText() }
             val finished = process.waitFor(3, TimeUnit.SECONDS)
-            if (finished && process.exitValue() == 0) {
-                // Return generic ROCm device if tool detected
-                list.add(
-                    AcceleratorDevice(
-                        index = 0,
-                        name = "AMD Radeon / Instinct GPU",
-                        type = AcceleratorType.AMD_ROCM,
-                        totalMemoryMb = 16384L,
-                        usedMemoryMb = 2048L,
-                        freeMemoryMb = 14336L,
-                        utilizationPercent = 12,
-                        temperatureCelsius = 48,
-                        driverVersion = "ROCm 6.x"
-                    )
-                )
+            if (!finished) {
+                process.destroyForcibly()
+                return list
             }
-        } catch (e: Exception) {
+            if (process.exitValue() == 0) {
+                val lines = output.lines().filter { it.isNotBlank() }
+                val headers = lines.firstOrNull()?.split(",")?.map { it.trim().lowercase() }.orEmpty()
+                for ((rowIdx, line) in lines.drop(1).withIndex()) {
+                    val cols = line.split(",").map { it.trim() }
+                    if (cols.size < 2) continue
+                    fun findVal(vararg needles: String): Double? {
+                        val hIdx = headers.indexOfFirst { h -> needles.any { h.contains(it) } }
+                        return cols.getOrNull(hIdx)?.toDoubleOrNull()
+                    }
+                    val totalBytes = findVal("vram total memory", "total memory") ?: 0.0
+                    val usedBytes = findVal("vram total used", "used memory") ?: 0.0
+                    val totalMb = (totalBytes / (1024.0 * 1024.0)).toLong().coerceAtLeast(1L)
+                    val usedMb = (usedBytes / (1024.0 * 1024.0)).toLong().coerceIn(0L, totalMb)
+                    val util = findVal("gpu use")?.toInt()?.coerceIn(0, 100) ?: 0
+                    val temp = findVal("temperature")?.toInt()
+                    val name = cols.getOrNull(headers.indexOfFirst { it.contains("card") || it.contains("device") })?.takeIf { it.isNotBlank() }
+                        ?: "AMD ROCm GPU #$rowIdx"
+                    list.add(
+                        AcceleratorDevice(
+                            index = rowIdx,
+                            name = name,
+                            type = AcceleratorType.AMD_ROCM,
+                            totalMemoryMb = totalMb,
+                            usedMemoryMb = usedMb,
+                            freeMemoryMb = (totalMb - usedMb).coerceAtLeast(0L),
+                            utilizationPercent = util,
+                            temperatureCelsius = temp,
+                            driverVersion = "ROCm"
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
             // ROCm not found
         }
         return list
     }
 
     private fun queryAppleMetal(): List<AcceleratorDevice> {
-        return listOf(
-            AcceleratorDevice(
-                index = 0,
-                name = "Apple Silicon Unified GPU",
-                type = AcceleratorType.APPLE_METAL,
-                totalMemoryMb = 16384L,
-                usedMemoryMb = 3120L,
-                freeMemoryMb = 13264L,
-                utilizationPercent = 15,
-                temperatureCelsius = null,
-                driverVersion = "Metal 3"
-            )
-        )
+        val list = mutableListOf<AcceleratorDevice>()
+        try {
+            val process = ProcessBuilder("system_profiler", "SPDisplaysDataType")
+                .redirectErrorStream(true)
+                .start()
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            val finished = process.waitFor(3, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                return list
+            }
+            if (process.exitValue() == 0 && output.contains("Metal", ignoreCase = true)) {
+                val chipMatch = Regex("""Chipset Model:\s*(.+)""").find(output)
+                val vramMatch = Regex("""VRAM.*:\s*(\d+)\s*(MB|GB)""", RegexOption.IGNORE_CASE).find(output)
+                val gpuName = chipMatch?.groupValues?.get(1)?.trim() ?: "Apple Metal GPU"
+                val vramMb = if (vramMatch != null) {
+                    val v = vramMatch.groupValues[1].toLongOrNull() ?: 0L
+                    if (vramMatch.groupValues[2].equals("GB", ignoreCase = true)) v * 1024L else v
+                } else 0L
+                val metalVer = Regex("""Metal Support:\s*(.+)""").find(output)?.groupValues?.get(1)?.trim() ?: "Apple Metal"
+                list.add(
+                    AcceleratorDevice(
+                        index = 0,
+                        name = gpuName,
+                        type = AcceleratorType.APPLE_METAL,
+                        totalMemoryMb = vramMb,
+                        usedMemoryMb = 0L,
+                        freeMemoryMb = vramMb,
+                        utilizationPercent = 0,
+                        temperatureCelsius = null,
+                        driverVersion = metalVer
+                    )
+                )
+            }
+        } catch (_: Exception) {
+            // Non-macOS or system_profiler unavailable
+        }
+        return list
     }
 
     /**

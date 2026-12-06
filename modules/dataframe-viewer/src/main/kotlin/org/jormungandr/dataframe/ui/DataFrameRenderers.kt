@@ -74,14 +74,15 @@ class DataFrameHeaderRenderer(
 
             // Rich summary tooltip
             if (meta != null) {
+                val esc = org.jormungandr.core.util.SecurityEscaper::escapeHtml
                 label.toolTipText = buildString {
                     append("<html><body style='padding: 4px;'>")
-                    append("<b>Column:</b> ${meta.name} (<i>${meta.typeName}</i>)<br/>")
+                    append("<b>Column:</b> ${esc(meta.name)} (<i>${esc(meta.typeName)}</i>)<br/>")
                     append("<b>Total Rows:</b> ${meta.totalCount}<br/>")
                     append("<b>Nulls:</b> ${meta.nullCount} (%.1f%%)<br/>".format(meta.nullPercentage))
                     append("<b>Distinct:</b> ${meta.distinctCount}<br/>")
-                    if (meta.minVal != null) append("<b>Min:</b> ${meta.minVal}<br/>")
-                    if (meta.maxVal != null) append("<b>Max:</b> ${meta.maxVal}<br/>")
+                    if (meta.minVal != null) append("<b>Min:</b> ${esc(meta.minVal)}<br/>")
+                    if (meta.maxVal != null) append("<b>Max:</b> ${esc(meta.maxVal)}<br/>")
                     if (meta.meanVal != null) append("<b>Mean:</b> %.2f<br/>".format(meta.meanVal))
                     if (meta.stdDev != null) append("<b>StdDev:</b> %.2f<br/>".format(meta.stdDev))
                     append("</body></html>")

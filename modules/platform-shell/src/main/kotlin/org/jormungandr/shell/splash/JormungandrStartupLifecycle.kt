@@ -107,8 +107,10 @@ class JormungandrStartupActivity : ProjectActivity {
                     "Full Update"
                 }
 
-                val content = "A new release <b>v${info.latestVersion}</b> is available!<br/>" +
-                        "Payload: $badge.<br/>Click below to review release notes and apply."
+                val safeVer = org.jormungandr.core.util.SecurityEscaper.escapeHtml(info.latestVersion)
+                val safeBadge = org.jormungandr.core.util.SecurityEscaper.escapeHtml(badge)
+                val content = "A new release <b>v$safeVer</b> is available!<br/>" +
+                        "Payload: $safeBadge.<br/>Click below to review release notes and apply."
 
                 val notification = group.createNotification(
                     "🚀 Jörmungandr Update Available",

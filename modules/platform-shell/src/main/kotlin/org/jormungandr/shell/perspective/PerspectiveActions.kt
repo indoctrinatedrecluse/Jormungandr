@@ -39,5 +39,28 @@ class SwitchToCodePerspectiveAction : AnAction() {
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
         LOG.info("Switching to Code Perspective for project: ${project.name}")
+        val wm = ToolWindowManager.getInstance(project)
+        val nonCodeWindows = listOf(
+            "DataFrame Viewer",
+            "Scientific Plots",
+            "Variable Inspector",
+            "Jupyter Kernels",
+            "Database Studio",
+            "DuckDB Lakehouse",
+            "Data Pipelines",
+            "Vector DB & RAG",
+            "API & Inference Workbench",
+            "Model Hub",
+            "Query Plan Visualizer",
+            "R Console",
+            "Julia Studio",
+            "Multimodal AI Studio",
+            "Prompt Studio",
+            "LLM Eval & Red-Team"
+        )
+        for (id in nonCodeWindows) {
+            wm.getToolWindow(id)?.hide(null)
+        }
+        wm.getToolWindow("Project")?.activate(null)
     }
 }

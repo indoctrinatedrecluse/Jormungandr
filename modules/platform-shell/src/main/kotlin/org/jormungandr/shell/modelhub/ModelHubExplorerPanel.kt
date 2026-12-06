@@ -51,7 +51,7 @@ data class HuggingFaceModelCard(
  */
 class ModelHubExplorerPanel(
     val project: Project? = null
-) : JPanel(BorderLayout()) {
+) : JPanel(BorderLayout()), com.intellij.openapi.Disposable {
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val ollamaService = com.intellij.openapi.application.ApplicationManager.getApplication().getService(OllamaService::class.java)
@@ -67,6 +67,7 @@ class ModelHubExplorerPanel(
     private val hfCategoryCombo = JComboBox(arrayOf("All Categories", "Code Specialist", "Reasoning & Math", "Edge / Fast", "Embeddings"))
     private val hfSearchField = JBTextField(16)
     private val hfCardsContainer = JPanel()
+    private val hfStatusLabel = JBLabel("Curated Hub Catalog")
 
     private val curatedHfModels = listOf(
         HuggingFaceModelCard(
@@ -200,6 +201,12 @@ class ModelHubExplorerPanel(
             add(hfSearchField)
             val filterAction = { updateHfCards() }
             hfCategoryCombo.addActionListener { filterAction() }
+            val liveSearchBtn = JButton("🌐 Search Live HF API").apply {
+                isFocusable = false
+                addActionListener { searchHuggingFaceLive(hfSearchField.text.trim()) }
+            }
+            add(liveSearchBtn)
+            add(hfStatusLabel)
             hfSearchField.document.addDocumentListener(object : javax.swing.event.DocumentListener {
                 override fun insertUpdate(e: javax.swing.event.DocumentEvent?) = filterAction()
                 override fun removeUpdate(e: javax.swing.event.DocumentEvent?) = filterAction()
@@ -240,24 +247,35 @@ class ModelHubExplorerPanel(
     }
 
     private fun triggerModelPull(modelName: String) {
-        pullStatusLabel.text = "Starting pull for $modelName..."
+        if (org.jormungandr.shell.offline.OfflineModeService.getInstance().isOfflineModeEnabled) {
+            pullStatusLabel.text = "⚠️ Offline / Air-Gapped mode is active — model downloads are disabled."
+            return
+        }
+        val cleanTag = modelName.trim()
+        if (!Regex("^[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+)?(?::[a-zA-Z0-9._-]+)?$").matches(cleanTag)) {
+            pullStatusLabel.text = "❌ Invalid Ollama model tag: $modelName"
+            return
+        }
+        pullStatusLabel.text = "Starting pull for $cleanTag..."
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    val process = ProcessBuilder("ollama", "pull", modelName)
+                    val process = ProcessBuilder("ollama", "pull", cleanTag)
                         .redirectErrorStream(true)
                         .start()
+                    val output = process.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                     val exited = process.waitFor(120, java.util.concurrent.TimeUnit.SECONDS)
-                    if (exited && process.exitValue() == 0) {
-                        withContext(Dispatchers.Main) {
-                            pullStatusLabel.text = "✅ Successfully pulled $modelName!"
-                            refreshOllamaModels()
+                    if (!exited) {
+                        process.destroyForcibly()
+                    }
+                    withContext(Dispatchers.Main) {
+                        if (exited && process.exitValue() == 0) {
+                            pullStatusLabel.text = "✅ Successfully pulled $cleanTag!"
+                        } else {
+                            val msg = output.lineSequence().lastOrNull { it.isNotBlank() } ?: "Pull timed out or failed"
+                            pullStatusLabel.text = "⚠️ $cleanTag: $msg"
                         }
-                    } else {
-                        withContext(Dispatchers.Main) {
-                            pullStatusLabel.text = "⚠️ Pull finished or backgrounded: $modelName"
-                            refreshOllamaModels()
-                        }
+                        refreshOllamaModels()
                     }
                 }
             } catch (e: Exception) {
@@ -307,14 +325,84 @@ class ModelHubExplorerPanel(
         }
     }
 
-    private fun updateHfCards() {
-        hfCardsContainer.removeAll()
-        val catFilter = hfCategoryCombo.selectedItem as? String ?: "All Categories"
-        val query = hfSearchField.text.trim().lowercase()
+    private fun searchHuggingFaceLive(query: String) {
+        if (org.jormungandr.shell.offline.OfflineModeService.getInstance().isOfflineModeEnabled) {
+            hfStatusLabel.text = "⚠️ Offline Mode enabled — showing local curated catalog"
+            updateHfCards()
+            return
+        }
+        val cleanQuery = query.ifBlank { "qwen coder" }
+        hfStatusLabel.text = "Querying huggingface.co/api/models..."
+        scope.launch {
+            val fetched = withContext(Dispatchers.IO) {
+                runCatching {
+                    val encoded = java.net.URLEncoder.encode(cleanQuery, Charsets.UTF_8)
+                    val apiUrl = "https://huggingface.co/api/models?search=$encoded&limit=12&sort=downloads&direction=-1"
+                    val uri = org.jormungandr.core.util.SecurityEscaper.validateHttpUri(apiUrl).getOrThrow()
+                    val conn = (uri.toURL().openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        instanceFollowRedirects = false
+                        connectTimeout = 5000
+                        readTimeout = 8000
+                        setRequestProperty("Accept", "application/json")
+                    }
+                    try {
+                        if (conn.responseCode != 200) throw IllegalStateException("HTTP ${conn.responseCode}")
+                        val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        val arr = com.google.gson.JsonParser.parseString(body).asJsonArray
+                        arr.mapNotNull { elem ->
+                            val obj = elem.asJsonObject
+                            val id = obj.get("id")?.asString ?: obj.get("modelId")?.asString ?: return@mapNotNull null
+                            val tag = obj.get("pipeline_tag")?.asString ?: "Model"
+                            val downloads = obj.get("downloads")?.asLong ?: 0L
+                            val likes = obj.get("likes")?.asLong ?: 0L
+                            HuggingFaceModelCard(
+                                modelId = id,
+                                name = id.substringAfterLast('/'),
+                                category = tag,
+                                parameterCount = "API ($tag)",
+                                contextWindow = "★ $likes | ⬇ $downloads",
+                                license = "See HF Hub",
+                                description = "Live Hugging Face repository '$id' ($tag, $downloads downloads).",
+                                ollamaTag = null
+                            )
+                        }
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+            }
+            withContext(Dispatchers.Main) {
+                fetched.fold(
+                    onSuccess = { models ->
+                        if (models.isEmpty()) {
+                            hfStatusLabel.text = "No HF API matches for '$cleanQuery' — showing curated"
+                            updateHfCards()
+                        } else {
+                            hfStatusLabel.text = "🌐 Loaded ${models.size} live models from Hugging Face"
+                            updateHfCards(models)
+                        }
+                    },
+                    onFailure = { err ->
+                        hfStatusLabel.text = "HF API unavailable (${err.message?.take(35)}) — showing curated"
+                        updateHfCards()
+                    }
+                )
+            }
+        }
+    }
 
-        val filtered = curatedHfModels.filter { model ->
-            (catFilter == "All Categories" || model.category == catFilter) &&
-            (query.isEmpty() || model.name.lowercase().contains(query) || model.modelId.lowercase().contains(query) || model.description.lowercase().contains(query))
+    private fun updateHfCards(overrideList: List<HuggingFaceModelCard>? = null) {
+        hfCardsContainer.removeAll()
+        val filtered = if (overrideList != null) {
+            overrideList
+        } else {
+            val catFilter = hfCategoryCombo.selectedItem as? String ?: "All Categories"
+            val query = hfSearchField.text.trim().lowercase()
+            curatedHfModels.filter { model ->
+                (catFilter == "All Categories" || model.category == catFilter) &&
+                (query.isEmpty() || model.name.lowercase().contains(query) || model.modelId.lowercase().contains(query) || model.description.lowercase().contains(query))
+            }
         }
 
         for (m in filtered) {
@@ -351,7 +439,7 @@ class ModelHubExplorerPanel(
         topRow.add(metaLabel, BorderLayout.EAST)
         panel.add(topRow, BorderLayout.NORTH)
 
-        val descLabel = JBLabel("<html>${m.description}</html>").apply {
+        val descLabel = JBLabel("<html>${org.jormungandr.core.util.SecurityEscaper.escapeHtml(m.description)}</html>").apply {
             font = font.deriveFont(Font.PLAIN, 11.5f)
             foreground = Color(51, 65, 85)
         }
@@ -363,10 +451,11 @@ class ModelHubExplorerPanel(
             font = font.deriveFont(11f)
             toolTipText = "Copy python code to load this model with HuggingFace Transformers"
             addActionListener {
+                val safeModelId = org.jormungandr.core.util.SecurityEscaper.escapePythonString(m.modelId)
                 val code = """
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-model_id = "${m.modelId}"
+model_id = "$safeModelId"
 tokenizer = AutoTokenizer.from_pretrained(model_id)
 model = AutoModelForCausalLM.from_pretrained(model_id, device_map="auto", torch_dtype="auto")
 
@@ -396,6 +485,10 @@ print(tokenizer.decode(outputs[0], skip_special_tokens=True))
             isFocusable = false
             font = font.deriveFont(11f)
             addActionListener {
+                if (org.jormungandr.shell.offline.OfflineModeService.getInstance().isOfflineModeEnabled) {
+                    JOptionPane.showMessageDialog(this@ModelHubExplorerPanel, "Offline / Air-Gapped mode is enabled.", "Offline Mode", JOptionPane.WARNING_MESSAGE)
+                    return@addActionListener
+                }
                 if (Desktop.isDesktopSupported()) {
                     Desktop.getDesktop().browse(URI("https://huggingface.co/${m.modelId}"))
                 }
@@ -405,5 +498,9 @@ print(tokenizer.decode(outputs[0], skip_special_tokens=True))
 
         panel.add(actionsRow, BorderLayout.SOUTH)
         return panel
+    }
+
+    override fun dispose() {
+        runCatching { scope.cancel() }
     }
 }

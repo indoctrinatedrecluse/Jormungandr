@@ -27,21 +27,22 @@ object PlSqlEngine {
         return BLOCK_PATTERN.matcher(sql.trim()).find()
     }
 
+    @JvmOverloads
     fun execute(
         connection: Connection?,
         script: String,
-        maxRows: Int = 1000
+        maxRows: Int = 1000,
+        dryRunSimulation: Boolean = false
     ): PlSqlExecutionResult {
         val startTime = System.currentTimeMillis()
         val trimmed = script.trim()
         val serverOutput = mutableListOf<String>()
 
         return try {
-            // Check if connected to real Oracle JDBC
-            if (connection != null && !connection.isClosed && isOracleDriver(connection)) {
+            if (!dryRunSimulation && connection != null && !connection.isClosed) {
                 executeViaJdbc(connection, trimmed, serverOutput, maxRows, startTime)
             } else {
-                // Procedural simulation / mock runner
+                // Local sandbox interpreter when no live connection is attached or dry-run selected
                 executeProceduralSimulation(trimmed, serverOutput, startTime)
             }
         } catch (e: Exception) {
@@ -71,33 +72,65 @@ object PlSqlEngine {
         maxRows: Int,
         startTime: Long
     ): PlSqlExecutionResult {
-        // Enable DBMS_OUTPUT buffer
-        runCatching {
-            conn.prepareCall("BEGIN DBMS_OUTPUT.ENABLE(100000); END;").use { it.execute() }
+        val isOracle = isOracleDriver(conn)
+        if (isOracle) {
+            runCatching {
+                conn.prepareCall("BEGIN DBMS_OUTPUT.ENABLE(100000); END;").use { it.execute() }
+            }
         }
 
-        // Execute block
-        val affected: Int
+        var affected = 0
+        var resultDf: DataFrame? = null
         conn.createStatement().use { stmt ->
-            stmt.maxRows = maxRows
+            stmt.maxRows = maxRows.coerceAtLeast(1)
             val hasResultSet = stmt.execute(sql)
-            affected = if (hasResultSet) 0 else stmt.updateCount
+            if (hasResultSet) {
+                stmt.resultSet?.use { rs ->
+                    val meta = rs.metaData
+                    val count = meta.columnCount
+                    val colSpecs = (1..count).map { i ->
+                        val colName = meta.getColumnLabel(i) ?: meta.getColumnName(i) ?: "col_$i"
+                        val cat = org.jormungandr.database.engine.SchemaIntrospector.mapSqlTypeToCategory(
+                            meta.getColumnType(i),
+                            meta.getColumnTypeName(i) ?: "TEXT"
+                        )
+                        colName to cat
+                    }
+                    val rows = mutableListOf<List<Any?>>()
+                    while (rs.next()) {
+                        rows.add((1..count).map { rs.getObject(it) })
+                    }
+                    resultDf = DataFrame.buildWithStatistics("plsql_result", colSpecs, rows)
+                    affected = rows.size
+                }
+            } else {
+                affected = stmt.updateCount.coerceAtLeast(0)
+            }
         }
 
-        // Fetch DBMS_OUTPUT buffer
-        runCatching {
-            conn.prepareCall("BEGIN DBMS_OUTPUT.GET_LINE(?, ?); END;").use { call ->
-                call.registerOutParameter(1, java.sql.Types.VARCHAR)
-                call.registerOutParameter(2, java.sql.Types.NUMERIC)
+        if (isOracle) {
+            runCatching {
+                conn.prepareCall("BEGIN DBMS_OUTPUT.GET_LINE(?, ?); END;").use { call ->
+                    call.registerOutParameter(1, java.sql.Types.VARCHAR)
+                    call.registerOutParameter(2, java.sql.Types.NUMERIC)
 
-                while (true) {
-                    call.execute()
-                    val status = call.getInt(2)
-                    if (status != 0) break
-                    val line = call.getString(1) ?: ""
-                    serverOutput.add(line)
+                    while (true) {
+                        call.execute()
+                        val status = call.getInt(2)
+                        if (status != 0) break
+                        serverOutput.add(call.getString(1) ?: "")
+                    }
                 }
             }
+        }
+
+        if (resultDf == null && serverOutput.isNotEmpty()) {
+            val rows = serverOutput.mapIndexed { idx, line -> listOf(idx + 1, line) }
+            resultDf = DataFrame.buildWithStatistics(
+                "plsql_server_output",
+                listOf("line_num" to DataTypeCategory.INTEGER, "output_message" to DataTypeCategory.STRING),
+                rows
+            )
         }
 
         val duration = System.currentTimeMillis() - startTime
@@ -105,7 +138,7 @@ object PlSqlEngine {
             query = sql,
             isSuccess = true,
             serverOutput = serverOutput,
-            dataFrame = null,
+            dataFrame = resultDf,
             rowsAffected = affected,
             executionTimeMs = duration
         )

@@ -89,7 +89,7 @@ object NotebookDiffService {
                 oldCell != null && newCell != null -> {
                     val typeChanged = oldCell.cellType != newCell.cellType
                     val sourceChanged = oldCell.source != newCell.source
-                    val outputsChanged = oldCell.outputs.size != newCell.outputs.size
+                    val outputsChanged = oldCell.outputs != newCell.outputs
 
                     if (!typeChanged && !sourceChanged && !outputsChanged) {
                         unchanged++
@@ -139,17 +139,38 @@ object NotebookDiffService {
     private fun computeLineDiff(oldText: String, newText: String): List<String> {
         val oldLines = oldText.lines()
         val newLines = newText.lines()
-        val res = mutableListOf<String>()
+        val m = oldLines.size
+        val n = newLines.size
 
-        val maxLines = maxOf(oldLines.size, newLines.size)
-        for (j in 0 until maxLines) {
-            val o = oldLines.getOrNull(j)
-            val n = newLines.getOrNull(j)
-            if (o == n) {
-                if (n != null) res.add("  $n")
-            } else {
-                if (o != null) res.add("- $o")
-                if (n != null) res.add("+ $n")
+        // LCS dynamic programming table for accurate hunk-preserving line diff
+        val dp = Array(m + 1) { IntArray(n + 1) }
+        for (i in m - 1 downTo 0) {
+            for (j in n - 1 downTo 0) {
+                dp[i][j] = if (oldLines[i] == newLines[j]) {
+                    1 + dp[i + 1][j + 1]
+                } else {
+                    maxOf(dp[i + 1][j], dp[i][j + 1])
+                }
+            }
+        }
+
+        val res = mutableListOf<String>()
+        var i = 0
+        var j = 0
+        while (i < m || j < n) {
+            when {
+                i < m && j < n && oldLines[i] == newLines[j] -> {
+                    res.add("  ${newLines[j]}")
+                    i++; j++
+                }
+                i < m && (j == n || dp[i + 1][j] >= dp[i][j + 1]) -> {
+                    res.add("- ${oldLines[i]}")
+                    i++
+                }
+                else -> {
+                    res.add("+ ${newLines[j]}")
+                    j++
+                }
             }
         }
         return res

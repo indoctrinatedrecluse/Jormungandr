@@ -25,7 +25,9 @@ import org.jormungandr.core.ml.*
 import java.awt.*
 import java.awt.datatransfer.StringSelection
 import java.awt.geom.Path2D
-import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.*
 import javax.swing.*
 import javax.swing.border.EmptyBorder
@@ -40,7 +42,7 @@ import javax.swing.table.DefaultTableModel
 class MlExperimentStudioPanel(
     private val project: Project? = null,
     private val onInsertNotebook: ((String) -> Unit)? = null
-) : JPanel(BorderLayout()) {
+) : JPanel(BorderLayout()), com.intellij.openapi.Disposable {
 
     private val experimentCombo = JComboBox<String>()
     private var currentRuns: List<MlRun> = emptyList()
@@ -77,6 +79,12 @@ class MlExperimentStudioPanel(
     private val metricSelectorCombo = JComboBox<String>()
     private val statusLabel = JBLabel("Ready").apply {
         foreground = Color(110, 110, 110)
+    }
+
+    private val trackerListener: () -> Unit = {
+        SwingUtilities.invokeLater {
+            refreshRuns()
+        }
     }
 
     init {
@@ -122,11 +130,11 @@ class MlExperimentStudioPanel(
         setupTableInteractions()
         refreshExperiments()
 
-        MlExperimentTrackerService.addChangeListener {
-            SwingUtilities.invokeLater {
-                refreshRuns()
-            }
-        }
+        MlExperimentTrackerService.addChangeListener(trackerListener)
+    }
+
+    override fun dispose() {
+        MlExperimentTrackerService.removeChangeListener(trackerListener)
     }
 
     private fun createHeaderToolbar(): JPanel {
@@ -234,13 +242,14 @@ class MlExperimentStudioPanel(
     }
 
     private fun refreshRuns() {
+        MlExperimentTrackerService.syncFromNdjsonBridge()
         val expName = experimentCombo.selectedItem as? String ?: return
         val exp = MlExperimentTrackerService.getAllExperiments().find { it.name == expName } ?: return
 
         currentRuns = MlExperimentTrackerService.getRunsForExperiment(exp.experimentId)
 
         tableModel.rowCount = 0
-        val sdf = SimpleDateFormat("HH:mm:ss")
+        val sdf = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault())
 
         for (run in currentRuns) {
             val lossVal = run.getBestMetric("val_loss") ?: run.getBestMetric("loss") ?: run.getBestMetric("eval_loss")
@@ -262,7 +271,7 @@ class MlExperimentStudioPanel(
                     lossStr,
                     accStr,
                     run.durationFormatted,
-                    sdf.format(Date(run.startTime))
+                    sdf.format(Instant.ofEpochMilli(run.startTime))
                 )
             )
         }
@@ -381,11 +390,34 @@ class MlExperimentStudioPanel(
         panel.add(top, BorderLayout.NORTH)
 
         val vaultModel = DefaultTableModel(arrayOf("Model Name", "Format", "Size", "Linked Run ID", "Input Signature", "Output Signature"), 0)
-        vaultModel.addRow(arrayOf("qwen2.5_lora_rank16.safetensors", "SAFETENSORS", "1.2 GB", "r-lora16", "input_ids [1, 2048]", "logits [1, 2048, 151936]"))
-        vaultModel.addRow(arrayOf("xgboost_churn_v2.onnx", "ONNX", "4.8 MB", "r-xgb150", "features [1, 14] (float32)", "probabilities [1, 2]"))
-        vaultModel.addRow(arrayOf("random_forest_baseline.joblib", "JOBLIB", "12.3 MB", "r-rf100", "X [n, 14]", "prediction [n, 1]"))
+        fun reloadVaultTable() {
+            vaultModel.rowCount = 0
+            val saved = MlExperimentTrackerService.getRegisteredCheckpoints()
+            if (saved.isEmpty()) {
+                MlExperimentTrackerService.registerCheckpoint("qwen2.5_lora_rank16.safetensors", "SAFETENSORS", "1.2 GB", "r-lora16", "input_ids [1, 2048]", "logits [1, 2048, 151936]")
+                MlExperimentTrackerService.registerCheckpoint("xgboost_churn_v2.onnx", "ONNX", "4.8 MB", "r-xgb150", "features [1, 14] (float32)", "probabilities [1, 2]")
+                MlExperimentTrackerService.registerCheckpoint("random_forest_baseline.joblib", "JOBLIB", "12.3 MB", "r-rf100", "X [n, 14]", "prediction [n, 1]")
+            }
+            MlExperimentTrackerService.getRegisteredCheckpoints().forEach { row -> vaultModel.addRow(row) }
+        }
+        reloadVaultTable()
 
         val vaultTable = JTable(vaultModel).apply { rowHeight = 24 }
+        registerBtn.actionListeners.toList().forEach { registerBtn.removeActionListener(it) }
+        registerBtn.addActionListener {
+            val fChooser = JFileChooser()
+            if (fChooser.showOpenDialog(panel) == JFileChooser.APPROVE_OPTION) {
+                val sel = fChooser.selectedFile
+                val ext = sel.extension.uppercase().ifBlank { "BIN" }
+                val kb = sel.length() / 1024.0
+                val sizeStr = if (kb >= 1024.0) "%.1f MB".format(kb / 1024.0) else "%.0f KB".format(kb.coerceAtLeast(1.0))
+                val selectedRow = leaderboardTable.selectedRow
+                val linkedRun = if (selectedRow >= 0 && selectedRow < currentRuns.size) currentRuns[selectedRow].runId else "unlinked"
+                MlExperimentTrackerService.registerCheckpoint(sel.name, ext, sizeStr, linkedRun, "file:${sel.name}", "detected ($ext)")
+                reloadVaultTable()
+                statusLabel.text = "Linked checkpoint: ${sel.name} ($ext, $sizeStr) -> $linkedRun"
+            }
+        }
         panel.add(JBScrollPane(vaultTable), BorderLayout.CENTER)
         return panel
     }
@@ -494,8 +526,8 @@ class MlExperimentStudioPanel(
         )
 
         init {
-            background = Color.WHITE
-            border = LineBorder(Color(230, 230, 230), 1)
+            background = com.intellij.ui.JBColor(Color.WHITE, Color(30, 31, 34))
+            border = LineBorder(com.intellij.ui.JBColor(Color(230, 230, 230), Color(60, 63, 65)), 1)
         }
 
         fun setData(metricName: String, runs: List<MlRun>) {
@@ -554,24 +586,26 @@ class MlExperimentStudioPanel(
             val plotH = (h - padding * 2).coerceAtLeast(10)
 
             // Draw Gridlines and Axes
-            g2.color = Color(240, 240, 240)
+            val gridColor = com.intellij.ui.JBColor(Color(240, 240, 240), Color(55, 58, 66))
+            val labelColor = com.intellij.ui.JBColor(Color(140, 140, 140), Color(165, 175, 190))
+            g2.color = gridColor
             for (i in 0..4) {
                 val y = padding + (plotH * i / 4)
                 g2.drawLine(padding, y, w - padding, y)
 
                 val v = maxVal - (valRange * i / 4)
-                g2.color = Color(140, 140, 140)
+                g2.color = labelColor
                 g2.font = font.deriveFont(Font.PLAIN, 10f)
                 g2.drawString("%.3f".format(v), 8, y + 4)
-                g2.color = Color(240, 240, 240)
+                g2.color = gridColor
             }
 
-            g2.color = Color(180, 180, 180)
+            g2.color = com.intellij.ui.JBColor(Color(180, 180, 180), Color(95, 100, 110))
             g2.drawLine(padding, padding, padding, h - padding)
             g2.drawLine(padding, h - padding, w - padding, h - padding)
 
             // Step labels along X axis
-            g2.color = Color(140, 140, 140)
+            g2.color = labelColor
             g2.drawString("Step 1", padding, h - padding + 16)
             g2.drawString("Step $maxStep", w - padding - 30, h - padding + 16)
 

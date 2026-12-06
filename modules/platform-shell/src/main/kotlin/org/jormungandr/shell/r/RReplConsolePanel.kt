@@ -38,7 +38,7 @@ import javax.swing.border.LineBorder
  */
 class RReplConsolePanel(
     val project: Project? = null
-) : JPanel(BorderLayout()) {
+) : JPanel(BorderLayout()), com.intellij.openapi.Disposable {
 
     private val engine = RReplEngine()
     private val discoveryService = RDiscoveryService.getInstance()
@@ -316,5 +316,9 @@ class RReplConsolePanel(
 
         inputArea.text = snippet
         inputArea.requestFocus()
+    }
+
+    override fun dispose() {
+        runCatching { scope.cancel() }
     }
 }

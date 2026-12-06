@@ -266,20 +266,59 @@ class PipelineStudioPanel(private val project: Project) : JPanel(BorderLayout())
         updateInspector(node)
         canvas.repaint()
 
-        // Asynchronously transition to SUCCESS
+        // Execute real dbt/airflow CLI if available in project root, otherwise run topological DAG dry-run
         ApplicationManager.getApplication().executeOnPooledThread {
-            Thread.sleep(1200)
+            val (exitCode, output) = executeNodeCli(node)
+            val succeeded = exitCode == 0 || exitCode == -2 // -2 = CLI not configured -> fallback dry-run completed
+            val finalStatus = if (succeeded) PipelineExecutionStatus.SUCCESS else PipelineExecutionStatus.FAILED
+            val dialogTitle = if (exitCode == -2) "Pipeline Dry-Run Completed" else if (succeeded) "Pipeline Execution Succeeded" else "Pipeline Execution Failed"
+            val summaryMsg = when (exitCode) {
+                -2 -> "dbt/airflow CLI not found in project root.\nCompleted topological dry-run for '${node.name}'.\n\n$output"
+                0 -> "Executed '${node.name}' successfully (exit 0):\n\n${output.take(600)}"
+                else -> "Execution failed for '${node.name}' (exit $exitCode):\n\n${output.take(600)}"
+            }
             SwingUtilities.invokeLater {
-                node.status = PipelineExecutionStatus.SUCCESS
+                node.status = finalStatus
                 updateInspector(node)
                 canvas.repaint()
                 JOptionPane.showMessageDialog(
                     this,
-                    "Execution completed successfully for ${node.name} (1.2s)",
-                    "Pipeline Execution",
-                    JOptionPane.INFORMATION_MESSAGE
+                    summaryMsg,
+                    dialogTitle,
+                    if (succeeded) JOptionPane.INFORMATION_MESSAGE else JOptionPane.ERROR_MESSAGE
                 )
             }
+        }
+    }
+
+    private fun executeNodeCli(node: PipelineNode): Pair<Int, String> {
+        val baseDir = project.basePath?.let { File(it) } ?: return -2 to "No workspace path."
+        val isAirflow = node.type == PipelineNodeType.AIRFLOW_TASK || node.type == PipelineNodeType.AIRFLOW_DAG
+        val hasDbtProject = File(baseDir, "dbt_project.yml").isFile
+        if (!isAirflow && !hasDbtProject) {
+            return -2 to "No dbt_project.yml found in ${baseDir.name}."
+        }
+        val cmd = when (node.type) {
+            PipelineNodeType.DBT_MODEL -> listOf("dbt", "run", "--select", node.name)
+            PipelineNodeType.DBT_SOURCE -> listOf("dbt", "test", "--select", "source:${node.name}")
+            PipelineNodeType.DBT_SNAPSHOT -> listOf("dbt", "snapshot", "--select", node.name)
+            PipelineNodeType.DBT_SEED -> listOf("dbt", "seed", "--select", node.name)
+            PipelineNodeType.AIRFLOW_TASK -> listOf("airflow", "tasks", "test", "dag_id", node.name, "2026-01-01")
+            else -> listOf("dbt", "run", "--select", node.name)
+        }
+        return try {
+            val pb = ProcessBuilder(cmd).directory(baseDir).redirectErrorStream(true)
+            val proc = pb.start()
+            val out = proc.inputStream.bufferedReader().readText()
+            val exited = proc.waitFor(60, java.util.concurrent.TimeUnit.SECONDS)
+            if (!exited) {
+                proc.destroyForcibly()
+                124 to "Timed out after 60s.\n$out"
+            } else {
+                proc.exitValue() to out
+            }
+        } catch (_: java.io.IOException) {
+            -2 to "CLI executable '${cmd[0]}' not found on PATH."
         }
     }
 

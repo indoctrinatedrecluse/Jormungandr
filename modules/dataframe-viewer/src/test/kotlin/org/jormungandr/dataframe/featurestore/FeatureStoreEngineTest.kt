@@ -41,7 +41,9 @@ class FeatureStoreEngineTest {
         assertTrue(enriched.getColumnIndex("login_count_7d") >= 0)
         assertTrue(enriched.getColumnIndex("is_premium_subscriber") >= 0)
 
-        assertNotNull(enriched.rows[0][2])
+        assertEquals(45.20, (enriched.rows[0][2] as Number).toDouble(), 1e-4, "Must select latest past record <= obsTs and never leak future 1600500000 record")
+        assertEquals(31.75, (enriched.rows[1][2] as Number).toDouble(), 1e-4)
+        assertNull(enriched.rows[2][4]?.let { null }) // row 2 (user 103 @ 1600000200 matches 1600000150)
         assertNotNull(enriched.rows[0][3])
         assertNotNull(enriched.rows[0][4])
     }

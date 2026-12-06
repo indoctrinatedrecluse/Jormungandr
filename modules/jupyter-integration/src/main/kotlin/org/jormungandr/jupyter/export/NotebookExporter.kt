@@ -1,5 +1,6 @@
 package org.jormungandr.jupyter.export
 
+import org.jormungandr.core.util.SecurityEscaper
 import org.jormungandr.jupyter.model.CellOutput
 import org.jormungandr.jupyter.model.CellType
 import org.jormungandr.jupyter.model.NotebookModel
@@ -64,11 +65,11 @@ object NotebookExporter {
                                     bodyBuilder.append("""            <div class="prompt output-prompt">$outPrompt</div>""").append("\n")
                                     bodyBuilder.append("""            <div class="output-content">""").append("\n")
                                     when {
-                                        png != null -> {
-                                            bodyBuilder.append("""                <img class="output-image" src="data:image/png;base64,$png" alt="Plot output" />""").append("\n")
+                                        png != null && SecurityEscaper.isValidBase64(png) -> {
+                                            bodyBuilder.append("""                <img class="output-image" src="data:image/png;base64,${png.trim()}" alt="Plot output" />""").append("\n")
                                         }
                                         html != null -> {
-                                            bodyBuilder.append("""                <div class="output-html">$html</div>""").append("\n")
+                                            bodyBuilder.append("""                <div class="output-html">${SecurityEscaper.sanitizeRichOutputHtml(html)}</div>""").append("\n")
                                         }
                                         text != null -> {
                                             bodyBuilder.append("""                <pre>${escapeHtml(stripAnsi(text))}</pre>""").append("\n")
@@ -85,11 +86,11 @@ object NotebookExporter {
 
                                     bodyBuilder.append("""        <div class="output-display">""").append("\n")
                                     when {
-                                        png != null -> {
-                                            bodyBuilder.append("""            <img class="output-image" src="data:image/png;base64,$png" alt="Display output" />""").append("\n")
+                                        png != null && SecurityEscaper.isValidBase64(png) -> {
+                                            bodyBuilder.append("""            <img class="output-image" src="data:image/png;base64,${png.trim()}" alt="Display output" />""").append("\n")
                                         }
                                         html != null -> {
-                                            bodyBuilder.append("""            <div class="output-html">$html</div>""").append("\n")
+                                            bodyBuilder.append("""            <div class="output-html">${SecurityEscaper.sanitizeRichOutputHtml(html)}</div>""").append("\n")
                                         }
                                         text != null -> {
                                             bodyBuilder.append("""            <pre>${escapeHtml(stripAnsi(text))}</pre>""").append("\n")
@@ -129,6 +130,7 @@ object NotebookExporter {
             <html lang="en">
             <head>
                 <meta charset="UTF-8">
+                <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
                 <meta name="viewport" content="width=device-width, initial-scale=1.0">
                 <title>${escapeHtml(title)} - Jörmungandr Notebook</title>
                 <style>
@@ -439,13 +441,13 @@ object NotebookExporter {
 
                 CellType.CODE -> {
                     sb.append("\\begin{lstlisting}[language=Python]\n")
-                    sb.append(cell.source)
+                    sb.append(cell.source.replace("\\end{lstlisting}", "\\end {lstlisting}"))
                     sb.append("\n\\end{lstlisting}\n\n")
                 }
 
                 CellType.RAW -> {
                     sb.append("\\begin{verbatim}\n")
-                    sb.append(cell.source)
+                    sb.append(cell.source.replace("\\end{verbatim}", "\\end {verbatim}"))
                     sb.append("\n\\end{verbatim}\n\n")
                 }
             }

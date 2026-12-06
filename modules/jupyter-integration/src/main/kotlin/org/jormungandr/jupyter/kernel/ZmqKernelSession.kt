@@ -8,6 +8,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.jormungandr.jupyter.model.CellOutput
 import org.jormungandr.jupyter.model.JupyterKernelSpec
 import org.zeromq.SocketType
@@ -44,7 +46,9 @@ class ZmqKernelSession(
 
     private val gson = Gson()
     private val executionCounter = AtomicInteger(1)
-    private val sessionScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var sessionScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val lifecycleMutex = Mutex()
+    private val socketSendLock = Any()
 
     private var zContext: ZContext? = null
     private var shellSocket: ZMQ.Socket? = null
@@ -65,8 +69,12 @@ class ZmqKernelSession(
     private val executionOutputs = ConcurrentHashMap<String, MutableList<CellOutput>>()
 
     override suspend fun start(): Boolean = withContext(Dispatchers.IO) {
-        if (_status.value.isRunning && kernelProcess?.isAlive == true) return@withContext true
-        _status.value = KernelStatus.STARTING
+        lifecycleMutex.withLock {
+            if (_status.value.isRunning && kernelProcess?.isAlive == true) return@withLock true
+            if (!sessionScope.isActive) {
+                sessionScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+            }
+            _status.value = KernelStatus.STARTING
 
         try {
             // 1. Allocate 5 available TCP ports
@@ -93,6 +101,10 @@ class ZmqKernelSession(
             }
 
             val connFile = File.createTempFile("jormungandr_kernel_", ".json")
+            connFile.setReadable(false, false)
+            connFile.setReadable(true, true)
+            connFile.setWritable(false, false)
+            connFile.setWritable(true, true)
             connFile.deleteOnExit()
             connFile.writeText(gson.toJson(connObj), Charsets.UTF_8)
             connectionFile = connFile
@@ -142,7 +154,7 @@ class ZmqKernelSession(
             if (!proc.isAlive) {
                 LOG.error("Jupyter kernel process terminated prematurely with exit code: ${proc.exitValue()}")
                 _status.value = KernelStatus.DEAD
-                return@withContext false
+                return@withLock false
             }
 
             // 4. Initialize ZeroMQ sockets via JeroMQ
@@ -195,6 +207,7 @@ class ZmqKernelSession(
             LOG.error("Failed to start ZmqKernelSession", e)
             false
         }
+        }
     }
 
     override suspend fun execute(code: String, onOutput: (CellOutput) -> Unit): ExecutionResult = withContext(Dispatchers.IO) {
@@ -213,7 +226,7 @@ class ZmqKernelSession(
 
         pendingExecutions[msgId] = deferred
         outputListeners[msgId] = onOutput
-        executionOutputs[msgId] = mutableListOf()
+        executionOutputs[msgId] = java.util.Collections.synchronizedList(mutableListOf())
 
         val header = JsonObject().apply {
             addProperty("msg_id", msgId)
@@ -233,7 +246,9 @@ class ZmqKernelSession(
             addProperty("stop_on_error", true)
         }
 
-        sendMessage(shellSocket!!, header, content)
+        synchronized(socketSendLock) {
+            sendMessage(shellSocket!!, header, content)
+        }
         _status.value = KernelStatus.BUSY
 
         try {
@@ -268,7 +283,9 @@ class ZmqKernelSession(
                 addProperty("msg_type", "interrupt_request")
                 addProperty("version", "5.3")
             }
-            sendMessage(ctrl, header, JsonObject())
+            synchronized(socketSendLock) {
+                sendMessage(ctrl, header, JsonObject())
+            }
         }
         Unit
     }
@@ -281,24 +298,32 @@ class ZmqKernelSession(
     }
 
     override suspend fun shutdown() = withContext(Dispatchers.IO) {
-        _status.value = KernelStatus.DISCONNECTED
-        sessionScope.cancel()
-
-        runCatching {
-            val ctrl = controlSocket
-            if (ctrl != null) {
-                val header = JsonObject().apply {
-                    addProperty("msg_id", UUID.randomUUID().toString())
-                    addProperty("username", "jormungandr")
-                    addProperty("session", id)
-                    addProperty("date", Instant.now().toString())
-                    addProperty("msg_type", "shutdown_request")
-                    addProperty("version", "5.3")
+        lifecycleMutex.withLock {
+            _status.value = KernelStatus.DISCONNECTED
+            sessionScope.cancel()
+            pendingExecutions.values.forEach { d ->
+                if (!d.isCompleted) {
+                    d.complete(ExecutionResult(0, false, listOf(CellOutput.ErrorOutput("KernelShutdown", "Kernel was shut down.", emptyList()))))
                 }
-                val content = JsonObject().apply { addProperty("restart", false) }
-                sendMessage(ctrl, header, content)
             }
-        }
+
+            runCatching {
+                val ctrl = controlSocket
+                if (ctrl != null) {
+                    val header = JsonObject().apply {
+                        addProperty("msg_id", UUID.randomUUID().toString())
+                        addProperty("username", "jormungandr")
+                        addProperty("session", id)
+                        addProperty("date", Instant.now().toString())
+                        addProperty("msg_type", "shutdown_request")
+                        addProperty("version", "5.3")
+                    }
+                    val content = JsonObject().apply { addProperty("restart", false) }
+                    synchronized(socketSendLock) {
+                        sendMessage(ctrl, header, content)
+                    }
+                }
+            }
 
         kernelProcess?.destroyForcibly()
         kernelProcess = null
@@ -317,6 +342,7 @@ class ZmqKernelSession(
 
         connectionFile?.delete()
         connectionFile = null
+        }
     }
 
     private fun startIopubListener(iopub: ZMQ.Socket) {
@@ -338,7 +364,7 @@ class ZmqKernelSession(
                             val reply = pendingReplies[parentMsgId]
                             val deferred = pendingExecutions[parentMsgId]
                             if (reply != null && deferred != null && !deferred.isCompleted) {
-                                val outs = outputList?.toList() ?: emptyList()
+                                val outs = outputList?.let { synchronized(it) { it.toList() } } ?: emptyList()
                                 deferred.complete(ExecutionResult(reply.count, reply.isOk, outs))
                             }
                         } else if (state == "busy") {
@@ -421,8 +447,8 @@ class ZmqKernelSession(
                     // Grace delay: wait up to 250ms for IOPub status:idle to flush remaining outputs
                     launch {
                         delay(250)
-                        val outputs = executionOutputs[parentMsgId]?.toList() ?: emptyList()
-                        deferred?.complete(ExecutionResult(count, isOk, outputs))
+                        val outs = executionOutputs[parentMsgId]?.let { synchronized(it) { it.toList() } } ?: emptyList()
+                        deferred?.complete(ExecutionResult(count, isOk, outs))
                     }
                 }
             }
@@ -487,6 +513,16 @@ class ZmqKernelSession(
                 socket.recv()
             }
 
+            if (secretKeySpec != null) {
+                val expectedSig = computeHmac(headerStr, parentHeaderStr, metadataStr, contentStr)
+                val sigBytes = sig.lowercase().toByteArray(StandardCharsets.UTF_8)
+                val expectedBytes = expectedSig.lowercase().toByteArray(StandardCharsets.UTF_8)
+                if (!java.security.MessageDigest.isEqual(sigBytes, expectedBytes)) {
+                    LOG.warn("Rejected ZMQ message with invalid HMAC signature on session $id")
+                    return@runCatching null
+                }
+            }
+
             val header = JsonParser.parseString(headerStr).asJsonObject
             val parentHeader = if (parentHeaderStr.isNotBlank()) JsonParser.parseString(parentHeaderStr).asJsonObject else JsonObject()
             val metadata = if (metadataStr.isNotBlank()) JsonParser.parseString(metadataStr).asJsonObject else JsonObject()
@@ -520,15 +556,13 @@ class ZmqKernelSession(
 
     private fun computeHmac(vararg parts: String): String {
         val key = secretKeySpec ?: return ""
-        return runCatching {
-            val mac = Mac.getInstance("HmacSHA256")
-            mac.init(key)
-            for (part in parts) {
-                mac.update(part.toByteArray(StandardCharsets.UTF_8))
-            }
-            val digest = mac.doFinal()
-            digest.joinToString("") { "%02x".format(it) }
-        }.getOrDefault("")
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(key)
+        for (part in parts) {
+            mac.update(part.toByteArray(StandardCharsets.UTF_8))
+        }
+        val digest = mac.doFinal()
+        return digest.joinToString("") { "%02x".format(it) }
     }
 
     private fun parseData(obj: JsonObject?): Map<String, Any> {
@@ -557,10 +591,11 @@ for _p in [_curr_dir, os.path.abspath(os.path.join(_curr_dir, "..")), os.path.ab
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+__JG_BRIDGE_TOKEN = "${org.jormungandr.core.util.SecurityEscaper.escapePythonString(JupyterIdeActionBridge.BRIDGE_TOKEN)}"
 class _JormungandrSdk:
     @staticmethod
     def _trigger(action, **kwargs):
-        payload = {"action": action, **kwargs}
+        payload = {"action": action, "bridge_token": __JG_BRIDGE_TOKEN, **kwargs}
         print("__JG_IDE_ACTION__" + json.dumps(payload) + "__JG_IDE_ACTION_END__", flush=True)
         t = kwargs.get("title") or action
         p = kwargs.get("path") or ""

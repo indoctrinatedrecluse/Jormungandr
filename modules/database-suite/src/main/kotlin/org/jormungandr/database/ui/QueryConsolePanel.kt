@@ -213,29 +213,41 @@ class QueryConsolePanel(private val project: com.intellij.openapi.project.Projec
         }
 
         timerLabel.text = "⏱ Running..."
-        val result = SqlQueryExecutor.execute(conn, sql, limit, "query_results")
-        timerLabel.text = "⏱ ${result.executionTimeMs} ms"
+        statusLabel.text = "Executing SQL on ${config.name}..."
+        java.util.concurrent.CompletableFuture.supplyAsync {
+            SqlQueryExecutor.execute(conn, sql, limit, "query_results")
+        }.whenComplete { result, err ->
+            SwingUtilities.invokeLater {
+                if (err != null || result == null) {
+                    timerLabel.text = "⏱ Error"
+                    statusLabel.text = "✗ ${err?.message ?: "Query execution failed"}"
+                    statusLabel.foreground = Color(200, 50, 50)
+                    return@invokeLater
+                }
+                timerLabel.text = "⏱ ${result.executionTimeMs} ms"
 
-        if (result.isSuccess) {
-            val df = result.dataFrame ?: DataFrame.empty("query_results")
-            gridPanel.dataFrame = df
-            statusLabel.text = "✓ ${df.rowCount} rows returned"
-            statusLabel.foreground = Color(40, 160, 60)
-        } else {
-            statusLabel.text = "✗ ${result.errorMessage}"
-            statusLabel.foreground = Color(200, 50, 50)
+                if (result.isSuccess) {
+                    val df = result.dataFrame ?: DataFrame.empty("query_results")
+                    gridPanel.dataFrame = df
+                    statusLabel.text = "✓ ${df.rowCount} rows returned"
+                    statusLabel.foreground = Color(40, 160, 60)
+                } else {
+                    statusLabel.text = "✗ ${result.errorMessage}"
+                    statusLabel.foreground = Color(200, 50, 50)
+                }
+
+                // Record execution in history
+                QueryHistoryManager.recordExecution(
+                    connectionId = config.id,
+                    connectionName = config.name,
+                    query = sql,
+                    durationMs = result.executionTimeMs,
+                    rowCount = result.dataFrame?.rowCount?.toInt() ?: result.rowsAffected,
+                    isSuccess = result.isSuccess,
+                    errorMessage = result.errorMessage
+                )
+            }
         }
-
-        // Record execution in history
-        QueryHistoryManager.recordExecution(
-            connectionId = config.id,
-            connectionName = config.name,
-            query = sql,
-            durationMs = result.executionTimeMs,
-            rowCount = result.dataFrame?.rowCount?.toInt() ?: result.rowsAffected,
-            isSuccess = result.isSuccess,
-            errorMessage = result.errorMessage
-        )
     }
 
     private fun showExportMenu(anchor: JComponent) {

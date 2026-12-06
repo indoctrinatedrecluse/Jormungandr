@@ -709,6 +709,17 @@ object JormungandrBranding {
     }
 
     /**
+     * Unregisters global AWT listener to release UI references on shutdown.
+     */
+    fun dispose() {
+        awtEventListener?.let { listener ->
+            runCatching { Toolkit.getDefaultToolkit().removeAWTEventListener(listener) }
+            awtEventListener = null
+        }
+        isInitialized = false
+    }
+
+    /**
      * Substitutes known upstream branding substrings with Jörmungandr equivalents.
      */
     fun rebrandText(text: String): String {

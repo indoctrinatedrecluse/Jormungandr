@@ -16,7 +16,37 @@
 
 package org.jormungandr.database.engine
 
+import org.jormungandr.core.util.SecurityEscaper
 import org.jormungandr.database.model.DatabaseDialect
+
+private fun dialectQuoteChar(dialect: DatabaseDialect): Char =
+    if (dialect == DatabaseDialect.MYSQL) '`' else '"'
+
+private fun quoteId(identifier: String, dialect: DatabaseDialect): String =
+    SecurityEscaper.quoteSqlIdentifier(identifier, quoteChar = dialectQuoteChar(dialect), alwaysQuote = false)
+
+private fun qualifiedCol(alias: String, column: String, dialect: DatabaseDialect): String {
+    val qCol = quoteId(column, dialect)
+    return if (alias.isNotBlank()) "${quoteId(alias, dialect)}.$qCol" else qCol
+}
+
+private fun formatSqlScalar(rawToken: String): String {
+    val trimmed = rawToken.trim()
+    val unwrapped = if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+        trimmed.substring(1, trimmed.length - 1).replace("''", "'")
+    } else {
+        trimmed
+    }
+    return if (trimmed.matches(Regex("^-?\\d+(\\.\\d+)?$")) ||
+        trimmed.equals("NULL", ignoreCase = true) ||
+        trimmed.equals("TRUE", ignoreCase = true) ||
+        trimmed.equals("FALSE", ignoreCase = true)
+    ) {
+        trimmed
+    } else {
+        "'${SecurityEscaper.escapeSqlStringLiteral(unwrapped)}'"
+    }
+}
 
 /**
  * Represents a table referenced in a visual query.
@@ -27,11 +57,16 @@ data class QueryTable(
     val schemaName: String? = null
 ) {
     val qualifiedName: String
-        get() = if (schemaName.isNullOrBlank() || schemaName == "main" || schemaName == "public") {
-            tableName
+        get() = qualifiedSqlName(DatabaseDialect.SQLITE)
+
+    fun qualifiedSqlName(dialect: DatabaseDialect): String {
+        val qTable = quoteId(tableName, dialect)
+        return if (schemaName.isNullOrBlank() || schemaName == "main" || schemaName == "public") {
+            qTable
         } else {
-            "$schemaName.$tableName"
+            "${quoteId(schemaName, dialect)}.$qTable"
         }
+    }
 }
 
 /**
@@ -89,7 +124,7 @@ data class QueryColumn(
     val isIncluded: Boolean = true
 ) {
     fun toSqlExpression(dialect: DatabaseDialect = DatabaseDialect.SQLITE): String {
-        val colRef = if (tableAlias.isNotBlank()) "$tableAlias.$columnName" else columnName
+        val colRef = qualifiedCol(tableAlias, columnName, dialect)
         val expr = when (aggregate) {
             AggregateFunction.NONE -> colRef
             AggregateFunction.COUNT -> "COUNT($colRef)"
@@ -100,7 +135,7 @@ data class QueryColumn(
             AggregateFunction.MAX -> "MAX($colRef)"
         }
         return if (outputAlias.isNotBlank()) {
-            "$expr AS $outputAlias"
+            "$expr AS ${quoteId(outputAlias, dialect)}"
         } else {
             expr
         }
@@ -150,7 +185,7 @@ data class QueryFilter(
     val isHaving: Boolean = false
 ) {
     fun toSqlExpression(dialect: DatabaseDialect = DatabaseDialect.SQLITE): String {
-        val colRef = if (tableAlias.isNotBlank()) "$tableAlias.$columnName" else columnName
+        val colRef = qualifiedCol(tableAlias, columnName, dialect)
         if (!operator.requiresValue) {
             return "$colRef ${operator.symbol}"
         }
@@ -158,45 +193,36 @@ data class QueryFilter(
         val trimmedValue = value.trim()
         val formattedValue = when {
             operator == ComparisonOperator.IN || operator == ComparisonOperator.NOT_IN -> {
-                if (trimmedValue.startsWith("(") && trimmedValue.endsWith(")")) {
-                    trimmedValue
+                val inner = if (trimmedValue.startsWith("(") && trimmedValue.endsWith(")") && trimmedValue.length >= 2) {
+                    trimmedValue.substring(1, trimmedValue.length - 1)
                 } else {
-                    // Split comma-separated tokens, quote strings if unquoted
-                    val items = trimmedValue.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-                    val quoted = items.joinToString(", ") { item ->
-                        if (item.matches(Regex("^-?\\d+(\\.\\d+)?$")) || item.startsWith("'")) item
-                        else "'${item.replace("'", "''")}'"
-                    }
-                    "($quoted)"
+                    trimmedValue
                 }
+                val items = inner.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                val quoted = items.joinToString(", ") { item -> formatSqlScalar(item) }
+                "($quoted)"
             }
             operator == ComparisonOperator.LIKE || operator == ComparisonOperator.NOT_LIKE || operator == ComparisonOperator.ILIKE -> {
-                if (trimmedValue.startsWith("'") && trimmedValue.endsWith("'")) trimmedValue
-                else "'$trimmedValue'"
+                val pattern = if (trimmedValue.length >= 2 && trimmedValue.startsWith("'") && trimmedValue.endsWith("'")) {
+                    trimmedValue.substring(1, trimmedValue.length - 1).replace("''", "'")
+                } else {
+                    trimmedValue
+                }
+                "'${SecurityEscaper.escapeSqlStringLiteral(pattern)}'"
             }
             operator == ComparisonOperator.BETWEEN -> {
-                // Expecting "val1 AND val2" or "val1, val2"
-                if (trimmedValue.contains(" AND ", ignoreCase = true)) {
-                    trimmedValue
+                val parts = if (trimmedValue.contains(" AND ", ignoreCase = true)) {
+                    trimmedValue.split(Regex("\\s+AND\\s+", RegexOption.IGNORE_CASE), limit = 2)
                 } else if (trimmedValue.contains(",")) {
-                    val parts = trimmedValue.split(",").map { it.trim() }
-                    if (parts.size >= 2) "${parts[0]} AND ${parts[1]}" else trimmedValue
+                    trimmedValue.split(",", limit = 2)
                 } else {
-                    trimmedValue
+                    listOf(trimmedValue, trimmedValue)
                 }
+                val left = formatSqlScalar(parts.getOrElse(0) { "" })
+                val right = formatSqlScalar(parts.getOrElse(1) { "" })
+                "$left AND $right"
             }
-            else -> {
-                if (trimmedValue.matches(Regex("^-?\\d+(\\.\\d+)?$")) ||
-                    trimmedValue.startsWith("'") ||
-                    trimmedValue.equals("NULL", ignoreCase = true) ||
-                    trimmedValue.equals("TRUE", ignoreCase = true) ||
-                    trimmedValue.equals("FALSE", ignoreCase = true)
-                ) {
-                    trimmedValue
-                } else {
-                    "'${trimmedValue.replace("'", "''")}'"
-                }
-            }
+            else -> formatSqlScalar(trimmedValue)
         }
 
         return "$colRef ${operator.symbol} $formattedValue"
@@ -235,11 +261,10 @@ data class VisualQueryModel(
 ) {
     fun hasAggregations(): Boolean = columns.any { it.isIncluded && it.aggregate != AggregateFunction.NONE }
 
-    fun getAutoGroupByColumns(): List<String> {
+    fun getAutoGroupByColumns(dialect: DatabaseDialect = DatabaseDialect.SQLITE): List<String> {
         if (!hasAggregations()) return emptyList()
-        // Standard SQL ANSI rule: Any column in SELECT that is not aggregated must be in GROUP BY
         return columns.filter { it.isIncluded && it.aggregate == AggregateFunction.NONE }
-            .map { if (it.tableAlias.isNotBlank()) "${it.tableAlias}.${it.columnName}" else it.columnName }
+            .map { qualifiedCol(it.tableAlias, it.columnName, dialect) }
             .distinct()
     }
 }
@@ -249,6 +274,8 @@ data class VisualQueryModel(
  * from [VisualQueryModel].
  */
 object VisualQueryGenerator {
+
+    private val ALLOWED_JOIN_OPERATORS = setOf("=", "!=", "<>", "<", "<=", ">", ">=")
 
     fun generateSql(model: VisualQueryModel, dialect: DatabaseDialect = DatabaseDialect.SQLITE): String {
         val primary = model.primaryTable ?: return "-- Please select a table to begin query construction"
@@ -277,24 +304,25 @@ object VisualQueryGenerator {
 
         // 2. FROM clause
         sb.append("FROM ")
-        sb.append(primary.qualifiedName)
+        sb.append(primary.qualifiedSqlName(dialect))
         if (primary.alias.isNotBlank() && primary.alias != primary.tableName) {
-            sb.append(" ").append(primary.alias)
+            sb.append(" ").append(quoteId(primary.alias, dialect))
         }
         sb.append("\n")
 
         // 3. JOIN clauses
         for (join in model.joins) {
-            sb.append(join.type.keyword).append(" ").append(join.table.qualifiedName)
+            sb.append(join.type.keyword).append(" ").append(join.table.qualifiedSqlName(dialect))
             if (join.table.alias.isNotBlank() && join.table.alias != join.table.tableName) {
-                sb.append(" ").append(join.table.alias)
+                sb.append(" ").append(quoteId(join.table.alias, dialect))
             }
 
             if (join.type != JoinType.CROSS && join.condition != null) {
                 val cond = join.condition
-                val left = if (cond.leftTableAlias.isNotBlank()) "${cond.leftTableAlias}.${cond.leftColumn}" else cond.leftColumn
-                val right = if (cond.rightTableAlias.isNotBlank()) "${cond.rightTableAlias}.${cond.rightColumn}" else cond.rightColumn
-                sb.append(" ON ").append(left).append(" ").append(cond.operator).append(" ").append(right)
+                val left = qualifiedCol(cond.leftTableAlias, cond.leftColumn, dialect)
+                val right = qualifiedCol(cond.rightTableAlias, cond.rightColumn, dialect)
+                val safeOp = cond.operator.trim().takeIf { it in ALLOWED_JOIN_OPERATORS } ?: "="
+                sb.append(" ON ").append(left).append(" ").append(safeOp).append(" ").append(right)
             }
             sb.append("\n")
         }
@@ -314,7 +342,14 @@ object VisualQueryGenerator {
         }
 
         // 5. GROUP BY clause
-        val groupByCols = (model.getAutoGroupByColumns() + model.customGroupBy).distinct()
+        val groupByCols = (model.getAutoGroupByColumns(dialect) + model.customGroupBy.map { raw ->
+            if (raw.contains('.')) {
+                val parts = raw.split('.', limit = 2)
+                qualifiedCol(parts[0], parts[1], dialect)
+            } else {
+                quoteId(raw, dialect)
+            }
+        }).distinct()
         if (groupByCols.isNotEmpty()) {
             sb.append("GROUP BY ")
             sb.append(groupByCols.joinToString(", "))
@@ -339,7 +374,7 @@ object VisualQueryGenerator {
         if (model.sorts.isNotEmpty()) {
             sb.append("ORDER BY ")
             val sortClauses = model.sorts.map { sort ->
-                val colRef = if (sort.tableAlias.isNotBlank()) "${sort.tableAlias}.${sort.columnName}" else sort.columnName
+                val colRef = qualifiedCol(sort.tableAlias, sort.columnName, dialect)
                 "$colRef ${sort.direction.name}"
             }
             sb.append(sortClauses.joinToString(", "))
@@ -382,8 +417,10 @@ object VisualQueryGenerator {
         val sb = StringBuilder()
         sb.append("import pandas as pd\n\n")
         sb.append("# 1. Load primary table\n")
-        sb.append("df = pd.read_sql(\"SELECT * FROM ${primary.tableName}\", con=engine)\n")
+        val primarySql = SecurityEscaper.escapePythonString("SELECT * FROM ${primary.qualifiedSqlName(DatabaseDialect.SQLITE)}")
+        sb.append("df = pd.read_sql(\"$primarySql\", con=engine)\n")
 
+        val usedVarNames = mutableSetOf("df")
         for (join in model.joins) {
             val cond = join.condition
             val how = when (join.type) {
@@ -393,44 +430,55 @@ object VisualQueryGenerator {
                 JoinType.FULL_OUTER -> "outer"
                 JoinType.CROSS -> "cross"
             }
-            sb.append("\n# Join ${join.table.tableName} (${how})\n")
-            sb.append("df_${join.table.alias} = pd.read_sql(\"SELECT * FROM ${join.table.tableName}\", con=engine)\n")
+            val joinVar = "df_${SecurityEscaper.sanitizePythonIdentifier(join.table.alias, usedVarNames)}"
+            val joinSql = SecurityEscaper.escapePythonString("SELECT * FROM ${join.table.qualifiedSqlName(DatabaseDialect.SQLITE)}")
+            sb.append("\n# Join ${join.table.tableName} ($how)\n")
+            sb.append("$joinVar = pd.read_sql(\"$joinSql\", con=engine)\n")
             if (cond != null && join.type != JoinType.CROSS) {
+                val lCol = SecurityEscaper.escapePythonString(cond.leftColumn)
+                val rCol = SecurityEscaper.escapePythonString(cond.rightColumn)
                 sb.append("df = df.merge(\n")
-                sb.append("    df_${join.table.alias},\n")
-                sb.append("    how='${how}',\n")
-                sb.append("    left_on='${cond.leftColumn}',\n")
-                sb.append("    right_on='${cond.rightColumn}'\n")
+                sb.append("    $joinVar,\n")
+                sb.append("    how='$how',\n")
+                sb.append("    left_on='$lCol',\n")
+                sb.append("    right_on='$rCol'\n")
                 sb.append(")\n")
             } else {
-                sb.append("df = df.merge(df_${join.table.alias}, how='${how}')\n")
+                sb.append("df = df.merge($joinVar, how='$how')\n")
             }
         }
 
-        // Filters
+        // Filters using safe bracket indexing instead of unescaped df.query string injection
         val whereFilters = model.filters.filter { !it.isHaving }
         if (whereFilters.isNotEmpty()) {
             sb.append("\n# Apply filters\n")
-            val queryParts = whereFilters.map { f ->
-                val col = f.columnName
-                val op = when (f.operator) {
-                    ComparisonOperator.EQUALS -> "=="
-                    ComparisonOperator.NOT_EQUALS -> "!="
-                    ComparisonOperator.GREATER -> ">"
-                    ComparisonOperator.GREATER_EQUAL -> ">="
-                    ComparisonOperator.LESS -> "<"
-                    ComparisonOperator.LESS_EQUAL -> "<="
-                    else -> "=="
+            val maskExprs = whereFilters.map { f ->
+                val colEsc = SecurityEscaper.escapePythonString(f.columnName)
+                val numVal = f.value.trim().toDoubleOrNull()
+                val pyVal = if (numVal != null) f.value.trim() else "\"${SecurityEscaper.escapePythonString(f.value.trim())}\""
+                when (f.operator) {
+                    ComparisonOperator.EQUALS -> "(df[\"$colEsc\"] == $pyVal)"
+                    ComparisonOperator.NOT_EQUALS -> "(df[\"$colEsc\"] != $pyVal)"
+                    ComparisonOperator.GREATER -> "(df[\"$colEsc\"] > $pyVal)"
+                    ComparisonOperator.GREATER_EQUAL -> "(df[\"$colEsc\"] >= $pyVal)"
+                    ComparisonOperator.LESS -> "(df[\"$colEsc\"] < $pyVal)"
+                    ComparisonOperator.LESS_EQUAL -> "(df[\"$colEsc\"] <= $pyVal)"
+                    ComparisonOperator.IS_NULL -> "df[\"$colEsc\"].isna()"
+                    ComparisonOperator.IS_NOT_NULL -> "df[\"$colEsc\"].notna()"
+                    ComparisonOperator.LIKE, ComparisonOperator.ILIKE -> {
+                        val pattern = SecurityEscaper.escapePythonString(f.value.trim().replace("%", ""))
+                        "df[\"$colEsc\"].astype(str).str.contains(\"$pattern\", case=${if (f.operator == ComparisonOperator.LIKE) "True" else "False"}, na=False)"
+                    }
+                    else -> "(df[\"$colEsc\"] == $pyVal)"
                 }
-                "$col $op ${f.value}"
             }
-            sb.append("df = df.query(\"${queryParts.joinToString(" and ")}\")\n")
+            sb.append("df = df[${maskExprs.joinToString(" & ")}]\n")
         }
 
         // Group by & Aggregations
         if (model.hasAggregations()) {
             sb.append("\n# Grouping and Aggregations\n")
-            val groupCols = model.getAutoGroupByColumns().map { it.substringAfter(".") }
+            val groupCols = model.getAutoGroupByColumns().map { it.substringAfter(".").trim('"') }
             val aggCols = model.columns.filter { it.isIncluded && it.aggregate != AggregateFunction.NONE }
 
             val aggMap = aggCols.joinToString(", ") { col ->
@@ -442,14 +490,15 @@ object VisualQueryGenerator {
                     AggregateFunction.MAX -> "max"
                     else -> "first"
                 }
-                "'${col.columnName}': '$func'"
+                "'${SecurityEscaper.escapePythonString(col.columnName)}': '$func'"
             }
-            sb.append("df = df.groupby([${groupCols.joinToString(", ") { "'$it'" }}]).agg({$aggMap}).reset_index()\n")
+            val groupList = groupCols.joinToString(", ") { "'${SecurityEscaper.escapePythonString(it)}'" }
+            sb.append("df = df.groupby([$groupList]).agg({$aggMap}).reset_index()\n")
         }
 
         // Sorts
         if (model.sorts.isNotEmpty()) {
-            val sortCols = model.sorts.map { "'${it.columnName}'" }
+            val sortCols = model.sorts.map { "'${SecurityEscaper.escapePythonString(it.columnName)}'" }
             val ascending = model.sorts.map { it.direction == SortDirection.ASC }
             sb.append("\n# Sorting\n")
             sb.append("df = df.sort_values(by=[${sortCols.joinToString(", ")}], ascending=[${ascending.joinToString(", ")}])\n")
@@ -469,14 +518,13 @@ object VisualQueryGenerator {
      * Generates instant DuckDB embedded Python script.
      */
     fun generateDuckDbPythonCode(model: VisualQueryModel): String {
-        val sql = generateSql(model, DatabaseDialect.DUCKDB).replace("\"\"\"", "\\\"\\\"\\\"")
+        val sqlEscaped = SecurityEscaper.escapePythonString(generateSql(model, DatabaseDialect.DUCKDB))
         return """
 import duckdb
 
 conn = duckdb.connect()
-df = conn.sql("'''
-$sql
-'''").df()
+sql = "$sqlEscaped"
+df = conn.sql(sql).df()
 
 print(df.info())
 print(df.head())

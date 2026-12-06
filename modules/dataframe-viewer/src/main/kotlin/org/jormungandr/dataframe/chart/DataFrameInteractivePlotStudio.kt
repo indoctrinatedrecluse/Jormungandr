@@ -323,59 +323,63 @@ class DataFrameInteractivePlotStudio(
         }
 
         val gson = Gson()
+        val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
+        val escScript = org.jormungandr.core.util.SecurityEscaper::escapeJsonForHtmlScript
         val title = "3D Scatter: $zCol vs ($xCol, $yCol)"
 
-        val traceJson = """
-            {
-                "type": "scatter3d",
-                "mode": "markers",
-                "x": ${gson.toJson(xVals)},
-                "y": ${gson.toJson(yVals)},
-                "z": ${gson.toJson(zVals)},
-                "text": ${gson.toJson(hoverText)},
-                "hoverinfo": "text",
-                "marker": {
-                    "size": 4.5,
-                    "opacity": 0.85,
-                    "colorscale": "$palette"
-                    ${if (colorVals.isNotEmpty() && colorVals.firstOrNull() is Number) ", \"color\": ${gson.toJson(colorVals)}, \"colorbar\": {\"title\": \"$colorCol\"}" else ""}
-                }
-            }
-        """.trimIndent()
+        val markerMap = mutableMapOf<String, Any>(
+            "size" to 4.5,
+            "opacity" to 0.85,
+            "colorscale" to palette
+        )
+        if (colorVals.isNotEmpty() && colorVals.firstOrNull() is Number) {
+            markerMap["color"] = colorVals
+            markerMap["colorbar"] = mapOf("title" to (colorCol ?: ""))
+        }
 
-        val layoutJson = """
-            {
-                "title": "$title",
-                "margin": {"l": 0, "r": 0, "b": 0, "t": 40},
-                "scene": {
-                    "xaxis": {"title": "$xCol", "backgroundcolor": "#f8fafc", "gridcolor": "#e2e8f0"},
-                    "yaxis": {"title": "$yCol", "backgroundcolor": "#f8fafc", "gridcolor": "#e2e8f0"},
-                    "zaxis": {"title": "$zCol", "backgroundcolor": "#f8fafc", "gridcolor": "#e2e8f0"},
-                    "camera": {"eye": {"x": 1.5, "y": 1.5, "z": 1.2}}
-                }
-            }
-        """.trimIndent()
+        val traceMap = mapOf(
+            "type" to "scatter3d",
+            "mode" to "markers",
+            "x" to xVals,
+            "y" to yVals,
+            "z" to zVals,
+            "text" to hoverText,
+            "hoverinfo" to "text",
+            "marker" to markerMap
+        )
+
+        val layoutMap = mapOf(
+            "title" to title,
+            "margin" to mapOf("l" to 0, "r" to 0, "b" to 0, "t" to 40),
+            "scene" to mapOf(
+                "xaxis" to mapOf("title" to xCol, "backgroundcolor" to "#f8fafc", "gridcolor" to "#e2e8f0"),
+                "yaxis" to mapOf("title" to yCol, "backgroundcolor" to "#f8fafc", "gridcolor" to "#e2e8f0"),
+                "zaxis" to mapOf("title" to zCol, "backgroundcolor" to "#f8fafc", "gridcolor" to "#e2e8f0"),
+                "camera" to mapOf("eye" to mapOf("x" to 1.5, "y" to 1.5, "z" to 1.2))
+            )
+        )
 
         val html = """
             <div id="chart-div" style="width:100%;height:100%;min-height:450px;"></div>
             <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
             <script>
-            var data = [$traceJson];
-            var layout = $layoutJson;
+            var data = [${escScript(gson.toJson(traceMap))}];
+            var layout = ${escScript(gson.toJson(layoutMap))};
             Plotly.newPlot('chart-div', data, layout, {responsive: true});
             </script>
         """.trimIndent()
 
+        val colorArg = if (colorCol != null) ", color=\"${escPy(colorCol)}\"" else ""
         val pyCode = """
             import plotly.express as px
             # Reproduce this 3D Scatter in Python
             fig = px.scatter_3d(
                 df,
-                x='$xCol',
-                y='$yCol',
-                z='$zCol'${if (colorCol != null) ", color='$colorCol'" else ""},
-                color_continuous_scale='$palette',
-                title='$title'
+                x="${escPy(xCol)}",
+                y="${escPy(yCol)}",
+                z="${escPy(zCol)}"$colorArg,
+                color_continuous_scale="${escPy(palette)}",
+                title="${escPy(title)}"
             )
             fig.show()
         """.trimIndent()
@@ -404,37 +408,35 @@ class DataFrameInteractivePlotStudio(
         }
 
         val gson = Gson()
+        val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
+        val escScript = org.jormungandr.core.util.SecurityEscaper::escapeJsonForHtmlScript
         val title = "3D Mesh Surface: $zCol vs ($xCol, $yCol)"
 
-        val traceJson = """
-            {
-                "type": "mesh3d",
-                "x": ${gson.toJson(xVals)},
-                "y": ${gson.toJson(yVals)},
-                "z": ${gson.toJson(zVals)},
-                "opacity": 0.8,
-                "colorscale": "$palette"
-            }
-        """.trimIndent()
+        val traceMap = mapOf(
+            "type" to "mesh3d",
+            "x" to xVals,
+            "y" to yVals,
+            "z" to zVals,
+            "opacity" to 0.8,
+            "colorscale" to palette
+        )
 
-        val layoutJson = """
-            {
-                "title": "$title",
-                "margin": {"l": 0, "r": 0, "b": 0, "t": 40},
-                "scene": {
-                    "xaxis": {"title": "$xCol"},
-                    "yaxis": {"title": "$yCol"},
-                    "zaxis": {"title": "$zCol"}
-                }
-            }
-        """.trimIndent()
+        val layoutMap = mapOf(
+            "title" to title,
+            "margin" to mapOf("l" to 0, "r" to 0, "b" to 0, "t" to 40),
+            "scene" to mapOf(
+                "xaxis" to mapOf("title" to xCol),
+                "yaxis" to mapOf("title" to yCol),
+                "zaxis" to mapOf("title" to zCol)
+            )
+        )
 
         val html = """
             <div id="chart-div" style="width:100%;height:100%;min-height:450px;"></div>
             <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
             <script>
-            var data = [$traceJson];
-            var layout = $layoutJson;
+            var data = [${escScript(gson.toJson(traceMap))}];
+            var layout = ${escScript(gson.toJson(layoutMap))};
             Plotly.newPlot('chart-div', data, layout, {responsive: true});
             </script>
         """.trimIndent()
@@ -442,13 +444,13 @@ class DataFrameInteractivePlotStudio(
         val pyCode = """
             import plotly.graph_objects as go
             fig = go.Figure(data=[go.Mesh3d(
-                x=df['$xCol'],
-                y=df['$yCol'],
-                z=df['$zCol'],
+                x=df["${escPy(xCol)}"],
+                y=df["${escPy(yCol)}"],
+                z=df["${escPy(zCol)}"],
                 opacity=0.8,
-                colorscale='$palette'
+                colorscale="${escPy(palette)}"
             )])
-            fig.update_layout(title='$title')
+            fig.update_layout(title="${escPy(title)}")
             fig.show()
         """.trimIndent()
 
@@ -478,24 +480,29 @@ class DataFrameInteractivePlotStudio(
         }
 
         val gson = Gson()
+        val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
+        val escScript = org.jormungandr.core.util.SecurityEscaper::escapeJsonForHtmlScript
         val title = "Correlation Matrix (${names.size} Numeric Columns)"
+
+        val traceMap = mapOf(
+            "z" to matrix,
+            "x" to names,
+            "y" to names,
+            "type" to "heatmap",
+            "colorscale" to palette,
+            "hoverongaps" to false
+        )
+        val layoutMap = mapOf(
+            "title" to title,
+            "margin" to mapOf("t" to 40, "b" to 60, "l" to 80, "r" to 20)
+        )
 
         val html = """
             <div id="chart-div" style="width:100%;height:100%;min-height:450px;"></div>
             <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
             <script>
-            var data = [{
-                z: ${gson.toJson(matrix)},
-                x: ${gson.toJson(names)},
-                y: ${gson.toJson(names)},
-                type: 'heatmap',
-                colorscale: '$palette',
-                hoverongaps: false
-            }];
-            var layout = {
-                title: '$title',
-                margin: {t: 40, b: 60, l: 80, r: 20}
-            };
+            var data = [${escScript(gson.toJson(traceMap))}];
+            var layout = ${escScript(gson.toJson(layoutMap))};
             Plotly.newPlot('chart-div', data, layout, {responsive: true});
             </script>
         """.trimIndent()
@@ -504,7 +511,7 @@ class DataFrameInteractivePlotStudio(
             import plotly.express as px
             numeric_cols = df.select_dtypes(include='number')
             corr = numeric_cols.corr()
-            fig = px.imshow(corr, text_auto=True, color_continuous_scale='$palette', title='$title')
+            fig = px.imshow(corr, text_auto=True, color_continuous_scale="${escPy(palette)}", title="${escPy(title)}")
             fig.show()
         """.trimIndent()
 
@@ -530,30 +537,30 @@ class DataFrameInteractivePlotStudio(
         }
 
         val gson = Gson()
+        val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
+        val escScript = org.jormungandr.core.util.SecurityEscaper::escapeJsonForHtmlScript
         val title = "Vega-Lite Reactive: $yCol vs $xCol"
 
-        val specJson = """
-            {
-                "${'$'}schema": "https://vega.github.io/schema/vega-lite/v5.json",
-                "description": "$title",
-                "width": "container",
-                "height": 380,
-                "data": {"values": ${gson.toJson(records)}},
-                "params": [
-                    {
-                        "name": "grid",
-                        "select": "interval",
-                        "bind": "scales"
-                    }
-                ],
-                "mark": {"type": "circle", "size": 60, "tooltip": true},
-                "encoding": {
-                    "x": {"field": "$xCol", "type": "quantitative"},
-                    "y": {"field": "$yCol", "type": "quantitative"}
-                    ${if (colorCol != null) ", \"color\": {\"field\": \"$colorCol\", \"type\": \"nominal\"}" else ""}
-                }
-            }
-        """.trimIndent()
+        val encodingMap = mutableMapOf<String, Any>(
+            "x" to mapOf("field" to xCol, "type" to "quantitative"),
+            "y" to mapOf("field" to yCol, "type" to "quantitative")
+        )
+        if (colorCol != null) {
+            encodingMap["color"] = mapOf("field" to colorCol, "type" to "nominal")
+        }
+
+        val specMap = mapOf(
+            "\$schema" to "https://vega.github.io/schema/vega-lite/v5.json",
+            "description" to title,
+            "width" to "container",
+            "height" to 380,
+            "data" to mapOf("values" to records),
+            "params" to listOf(
+                mapOf("name" to "grid", "select" to "interval", "bind" to "scales")
+            ),
+            "mark" to mapOf("type" to "circle", "size" to 60, "tooltip" to true),
+            "encoding" to encodingMap
+        )
 
         val html = """
             <div id="vis" style="width:100%;height:100%;min-height:450px;"></div>
@@ -561,17 +568,19 @@ class DataFrameInteractivePlotStudio(
             <script src="https://cdn.jsdelivr.net/npm/vega-lite@5"></script>
             <script src="https://cdn.jsdelivr.net/npm/vega-embed@6"></script>
             <script>
-            var spec = $specJson;
+            var spec = ${escScript(gson.toJson(specMap))};
             vegaEmbed('#vis', spec, {mode: "vega-lite"}).catch(console.warn);
             </script>
         """.trimIndent()
 
+        val colorEnc = if (colorCol != null) ", color=\"${escPy(colorCol)}:N\"" else ""
+        val colorTip = if (colorCol != null) ", \"${escPy(colorCol)}\"" else ""
         val pyCode = """
             import altair as alt
             chart = alt.Chart(df).mark_circle(size=60).encode(
-                x='$xCol:Q',
-                y='$yCol:Q'${if (colorCol != null) ", color='$colorCol:N'" else ""},
-                tooltip=['$xCol', '$yCol'${if (colorCol != null) ", '$colorCol'" else ""}]
+                x="${escPy(xCol)}:Q",
+                y="${escPy(yCol)}:Q"$colorEnc,
+                tooltip=["${escPy(xCol)}", "${escPy(yCol)}"$colorTip]
             ).interactive()
             chart.show()
         """.trimIndent()
@@ -612,6 +621,8 @@ class DataFrameInteractivePlotStudio(
             else -> "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
         }
 
+        val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
+        val escScript = org.jormungandr.core.util.SecurityEscaper::escapeJsonForHtmlScript
         val html = """
             <!DOCTYPE html>
             <html>
@@ -627,14 +638,23 @@ class DataFrameInteractivePlotStudio(
                 <div id="map"></div>
                 <script>
                 var map = L.map('map').setView([$centerLat, $centerLon], 10);
-                L.tileLayer('$tileUrl', {
+                L.tileLayer(${escScript(gson.toJson(tileUrl))}, {
                     maxZoom: 19,
                     attribution: '&copy; OpenStreetMap contributors'
                 }).addTo(map);
 
-                var points = ${gson.toJson(markers)};
+                var points = ${escScript(gson.toJson(markers))};
                 var group = L.featureGroup();
                 points.forEach(function(p) {
+                    var popupEl = document.createElement('div');
+                    var boldEl = document.createElement('b');
+                    boldEl.textContent = String(p.label || '');
+                    popupEl.appendChild(boldEl);
+                    popupEl.appendChild(document.createElement('br'));
+                    popupEl.appendChild(document.createTextNode('Lat: ' + p.lat));
+                    popupEl.appendChild(document.createElement('br'));
+                    popupEl.appendChild(document.createTextNode('Lon: ' + p.lon));
+
                     var m = L.circleMarker([p.lat, p.lon], {
                         radius: 6,
                         fillColor: "#3b82f6",
@@ -642,7 +662,7 @@ class DataFrameInteractivePlotStudio(
                         weight: 1.5,
                         opacity: 1,
                         fillOpacity: 0.8
-                    }).bindPopup("<b>" + p.label + "</b><br>Lat: " + p.lat + "<br>Lon: " + p.lon);
+                    }).bindPopup(popupEl);
                     group.addLayer(m);
                 });
                 group.addTo(map);
@@ -654,19 +674,20 @@ class DataFrameInteractivePlotStudio(
             </html>
         """.trimIndent()
 
+        val labelKey = escPy(labelCol ?: "")
         val pyCode = """
             import folium
-            m = folium.Map(location=[$centerLat, $centerLon], zoom_start=10, tiles='$tileProvider')
+            m = folium.Map(location=[$centerLat, $centerLon], zoom_start=10, tiles="${escPy(tileProvider)}")
             for _, row in df.iterrows():
                 folium.CircleMarker(
-                    location=[row['$latCol'], row['$lonCol']],
+                    location=[row["${escPy(latCol)}"], row["${escPy(lonCol)}"]],
                     radius=5,
-                    popup=str(row.get('$labelCol', '')),
-                    color='#1d4ed8',
+                    popup=str(row.get("$labelKey", "")),
+                    color="#1d4ed8",
                     fill=True,
-                    fill_color='#3b82f6'
+                    fill_color="#3b82f6"
                 ).add_to(m)
-            m.save('map.html')
+            m.save("map.html")
         """.trimIndent()
 
         return GeneratedVisual(title, html, pyCode)

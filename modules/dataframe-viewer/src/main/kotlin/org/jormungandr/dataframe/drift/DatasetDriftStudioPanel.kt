@@ -235,6 +235,7 @@ class DatasetDriftStudioPanel(
 
     private fun copyPythonScript() {
         val rep = currentReport ?: return
+        val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
         val code = """
             # Automated Dataset Drift Analysis (Scipy & Evidently)
             from scipy.stats import ks_2samp
@@ -246,7 +247,7 @@ class DatasetDriftStudioPanel(
             # df_ref = pd.read_csv(...)
             # df_tgt = pd.read_csv(...)
             
-            features = ${rep.featureDrifts.map { "'${it.featureName}'" }}
+            features = ${rep.featureDrifts.map { "\"${escPy(it.featureName)}\"" }}
             
             for col in features:
                 d_stat, p_val = ks_2samp(df_ref[col].dropna(), df_tgt[col].dropna())

@@ -5,6 +5,35 @@ All notable changes to the **Jörmungandr IDE** project will be documented in th
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-06
+
+### 🛡️ Production Hardening, Real Engine Implementations, Concurrency & Dark-Theme Polish
+
+The **v1.7.0** release completes a comprehensive end-to-end hardening and remediation pass across every subsystem in Jörmungandr IDE—replacing legacy stubs and simulators with real engine integrations, eliminating EDT blocks and resource leaks, tightening security validation, and polishing dark-theme rendering and portable packaging.
+
+---
+
+### 🌟 Key Highlights
+
+#### 🔒 1. Security Hardening & Validation
+- **Update Integrity & Path-Traversal Defense**: Enforced HTTPS/allowlisted endpoints in `UpdateCheckService` and `UpdateDownloadManager`, added strict canonical extraction bounds and Windows archive verification in `UpdateApplyManager`, and escaped update notification HTML via `SecurityEscaper`.
+- **Database & Process Safety**: Blocked unsafe JDBC connection properties (`BLOCKED_JDBC_PROPS`) and disallowed JDBC URL schemes in `ConnectionConfig`, escaped SQL identifiers cleanly, restricted temporary kernel runner script permissions (`SubprocessPythonSession`), and aligned Windows `@argfile` encoding (`windows-1252`).
+
+#### ⚙️ 2. Real Engine Implementations (No Stubs)
+- **Jupyter Remote Gateway & Notebook Rich Media**: Upgraded `RemoteJupyterGatewayClient` to `Gson` JSON parsing and real Jupyter Messaging Protocol v5 WebSocket (`/api/kernels/{id}/channels`) execution, interrupt, restart, and shutdown controls; enabled ZMQ routing for non-Python kernels; added `%%bash`, `%%sh`, `%%writefile`, `%%capture`, `%%time`, and `%time` magic preprocessing; added `AudioSystem` waveform extraction, JCEF/ISO-BMFF video playback, `ParserDelegator` HTML table parsing, DP LCS notebook diffing, and comment/string-aware DAG analysis.
+- **Database Suite & Persistent Connections**: Added persistent non-secret connection configs (`PropertiesComponent`) paired with `PasswordSafe` credential storage (`DatabaseConnectionManager`), real Redis RESP2 wire client support, reflective `OfflineModeService` checks in `DataLakeEngine`, and off-EDT query execution & `Test Connection` checks.
+- **DataFrame, Lakehouse & AI/ML Studios**: Wired `LlmEvalEngine` suites to live `OllamaService` (`/api/tags` & streaming `/api/generate` via `Gson`) with explicit `[Offline Dry-Run]` labeling when offline, live Hugging Face Model Hub search (`ModelHubExplorerPanel`), real `JULIA_DEPOT_PATH`/R runtime discovery without hardcoded machine paths or silent mocks, `rocm-smi` & macOS `system_profiler` GPU telemetry, real `BufferedImage` annotation & Hann-windowed DFT audio spectrograms, dynamic Polars plan snippets, and `~/.jormungandr/ml_runs.ndjson` experiment tracking persistence.
+
+#### ⚡ 3. Concurrency, Thread Safety & Memory Lifecycle
+- **Kernel & Coroutine Governance**: Added `lifecycleMutex`/`execMutex` guards, cancelled-scope regeneration on restart, thread-safe output buffers, and `Job.join()` sequential cell orchestration (`NotebookPanel`, `ZmqKernelSession`, `SubprocessPythonSession`).
+- **Leak & EDT Fixes**: Implemented `Disposable` cleanup and `content.setDisposer(...)` registration across studios and tool windows (`VariableInspectorToolWindowFactory`, `ScientificPlotsToolWindowFactory`, `DataFrameToolWindowFactory`, `DataFrameFileEditor`, `MlExperimentStudioPanel`, `MultimodalStudioPanel`, `ModelHubExplorerPanel`, `RemoteJupyterGatewayPanel`), capped plot cache size (`PlotManagerService`), converted 15 secondary DataFrame tabs to lazy initialization + chart downsampling (`DataFrameGridPanel`, `DataFrameChartView`), replaced `SimpleDateFormat` with `DateTimeFormatter`, and added concurrent subprocess stream draining.
+
+#### 🎨 4. UI/UX, Dark Theme & Portable Packaging
+- **Visual & Action Fixes**: Extended `JBColor` dark-theme support across canvases and diagrams (`SchemaDiagramPanel`, `DagCanvas`, `WebPlotViewComponent`, `MlExperimentStudioPanel`), fixed `DataContractStudioPanel` `<html>` title rendering, routed `DatabaseStudioPanel` Data Lake triggers to tab index `7`, made binary dataset file types (`Parquet`, `Arrow`, `ModelCheckpoint`) read-only, added Conda `environment.yml` provisioning + virtualenv terminal activation (`OpenJormungandrTerminalAction`), wired `SwitchToCodePerspectiveAction`, fixed classpath `/LICENSE` resolution in `AboutDialog`, and aligned `JormungandrRegistry` version reporting with `AppVersion.CURRENT`.
+- **Portable Tooling Cleanup**: Fixed newline generation in `tools/patch_portable_ide.py` and removed hardcoded local/developer paths from `DefaultSamplesInitializer`, `tools/generate_icons.py`, `tools/generate_splash.py`, and `tools/test_portable_packaging.ps1`.
+
+---
+
 ## [1.6.0] - 2026-10-16
 
 ### 🚀 Zero-Copy Streaming, Julia REPL, Frontier LLM Red-Teaming & Lakehouse Feature Store

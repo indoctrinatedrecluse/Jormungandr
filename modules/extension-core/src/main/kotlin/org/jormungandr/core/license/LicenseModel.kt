@@ -16,7 +16,9 @@
 
 package org.jormungandr.core.license
 
-import java.net.InetAddress
+import com.sun.jna.platform.win32.Advapi32Util
+import com.sun.jna.platform.win32.WinReg
+import java.io.File
 import java.security.MessageDigest
 
 /**
@@ -92,7 +94,7 @@ data class LicenseInfo(
 }
 
 /**
- * Computes deterministic machine hardware fingerprint (HWID).
+ * Computes deterministic machine hardware fingerprint (HWID) without blocking DNS calls.
  */
 object HwidGenerator {
 
@@ -102,24 +104,51 @@ object HwidGenerator {
     fun getHwid(): String {
         cachedHwid?.let { return it }
 
-        val hostname = runCatching { InetAddress.getLocalHost().hostName }.getOrDefault(System.getenv("COMPUTERNAME") ?: "localhost")
+        val machineGuid = resolveMachineId()
+        val hostname = System.getenv("COMPUTERNAME")
+            ?: System.getenv("HOSTNAME")
+            ?: "localhost"
         val osName = System.getProperty("os.name", "Windows")
         val osArch = System.getProperty("os.arch", "amd64")
         val userName = System.getProperty("user.name", "user")
 
-        val raw = "$hostname-$osName-$osArch-$userName".lowercase()
+        val raw = "$machineGuid-$hostname-$osName-$osArch-$userName".lowercase()
         val md = MessageDigest.getInstance("SHA-256")
         val digest = md.digest(raw.toByteArray(Charsets.UTF_8))
         val hex = digest.joinToString("") { "%02X".format(it) }
 
-        // Formatted as HWID-XXXX-XXXX-XXXX
-        val chunk1 = hex.substring(0, 4)
-        val chunk2 = hex.substring(4, 8)
-        val chunk3 = hex.substring(8, 12)
-        val chunk4 = hex.substring(12, 16)
-        val formatted = "HWID-$chunk1-$chunk2-$chunk3-$chunk4"
-
+        val formatted = "HWID-${hex.substring(0, 4)}-${hex.substring(4, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}"
         cachedHwid = formatted
         return formatted
+    }
+
+    private fun resolveMachineId(): String {
+        val os = System.getProperty("os.name", "").lowercase()
+        if (os.contains("windows")) {
+            val guid = runCatching {
+                if (Advapi32Util.registryValueExists(
+                        WinReg.HKEY_LOCAL_MACHINE,
+                        "SOFTWARE\\Microsoft\\Cryptography",
+                        "MachineGuid"
+                    )
+                ) {
+                    Advapi32Util.registryGetStringValue(
+                        WinReg.HKEY_LOCAL_MACHINE,
+                        "SOFTWARE\\Microsoft\\Cryptography",
+                        "MachineGuid"
+                    )
+                } else null
+            }.getOrNull()
+            if (!guid.isNullOrBlank()) return guid
+        } else {
+            for (path in listOf("/etc/machine-id", "/var/lib/dbus/machine-id")) {
+                val f = File(path)
+                if (f.exists()) {
+                    val content = runCatching { f.readText().trim() }.getOrNull()
+                    if (!content.isNullOrBlank()) return content
+                }
+            }
+        }
+        return ""
     }
 }

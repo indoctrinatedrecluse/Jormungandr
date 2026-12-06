@@ -30,7 +30,9 @@ import org.jormungandr.core.license.LicenseType
 import org.jormungandr.shell.icon.JormungandrIcons
 import java.awt.*
 import java.awt.datatransfer.StringSelection
-import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.*
 import javax.swing.*
 import javax.swing.border.CompoundBorder
@@ -242,11 +244,11 @@ class LicenseDialog(project: Project? = null) : DialogWrapper(project, true) {
         userLabel.text = "Owner: ${info.username.ifBlank { "N/A" }}"
         hwidLabel.text = info.hwid
 
-        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+        val sdf = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.getDefault()).withZone(ZoneId.systemDefault())
         val exp = info.expiresAt
         expiryLabel.text = when {
             info.licenseType == LicenseType.TRIAL -> "Trial Remaining: ${info.trialDaysRemaining} days"
-            exp != null -> "Expires: ${sdf.format(Date(exp))}"
+            exp != null -> "Expires: ${sdf.format(Instant.ofEpochMilli(exp))}"
             else -> "Subscription: Perpetual / Active"
         }
 
@@ -254,6 +256,10 @@ class LicenseDialog(project: Project? = null) : DialogWrapper(project, true) {
     }
 
     private fun doActivate() {
+        if (org.jormungandr.shell.offline.OfflineModeService.getInstance().isOfflineModeEnabled) {
+            JOptionPane.showMessageDialog(rootPane, "Offline / Air-Gapped mode is enabled. Disable offline mode to activate a license online.", "Offline Mode", JOptionPane.WARNING_MESSAGE)
+            return
+        }
         val key = inputKeyField.text.trim().uppercase()
         val username = inputUsernameField.text.trim()
         val password = String(inputPasswordField.password)
@@ -264,11 +270,12 @@ class LicenseDialog(project: Project? = null) : DialogWrapper(project, true) {
         }
 
         activateBtn.isEnabled = false
-        statusMessageLabel.text = "Contacting licensing server at https://licensor-h5zdysrkqa-uc.a.run.app..."
+        statusMessageLabel.text = "Contacting licensing server..."
 
-        GlobalScope.launch(Dispatchers.IO) {
-            val result = licenseService.activateLicense(key, username, password)
+        com.intellij.openapi.application.ApplicationManager.getApplication().executeOnPooledThread {
+            val result = kotlinx.coroutines.runBlocking { licenseService.activateLicense(key, username, password) }
             SwingUtilities.invokeLater {
+                if (!isShowing) return@invokeLater
                 activateBtn.isEnabled = true
                 if (result.isSuccess) {
                     val info = result.getOrThrow()
@@ -287,12 +294,17 @@ class LicenseDialog(project: Project? = null) : DialogWrapper(project, true) {
     }
 
     private fun performOnlineValidation() {
+        if (org.jormungandr.shell.offline.OfflineModeService.getInstance().isOfflineModeEnabled) {
+            statusMessageLabel.text = "Offline / Air-Gapped mode active — online validation skipped."
+            return
+        }
         refreshBtn.isEnabled = false
         statusMessageLabel.text = "Validating machine license with server..."
 
-        GlobalScope.launch(Dispatchers.IO) {
-            val result = licenseService.validateCurrentLicense()
+        com.intellij.openapi.application.ApplicationManager.getApplication().executeOnPooledThread {
+            val result = kotlinx.coroutines.runBlocking { licenseService.validateCurrentLicense() }
             SwingUtilities.invokeLater {
+                if (!isShowing) return@invokeLater
                 refreshBtn.isEnabled = true
                 if (result.isSuccess) {
                     val info = result.getOrThrow()

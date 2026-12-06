@@ -31,7 +31,7 @@ import javax.swing.table.DefaultTableModel
  */
 class VariableInspectorPanel(
     private val project: Project
-) : JPanel(BorderLayout()) {
+) : JPanel(BorderLayout()), com.intellij.openapi.Disposable {
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val service = VariableInspectorService.getInstance(project)
@@ -239,5 +239,9 @@ class VariableInspectorPanel(
                 }
             }
         }
+    }
+
+    override fun dispose() {
+        runCatching { scope.coroutineContext[kotlinx.coroutines.Job]?.cancel() }
     }
 }

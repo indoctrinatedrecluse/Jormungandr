@@ -1,6 +1,6 @@
-param(
+﻿param(
     [string]$SourceDir,
-    [string]$Version = "1.6.0",
+    [string]$Version = "1.7.0",
     [string]$OutputDir
 )
 
@@ -54,6 +54,9 @@ if ($OutputDir) {
 
 Write-Host "Compiling $issFile with args: $($isccArgs -join ' ')..." -ForegroundColor Cyan
 & $isccPath @isccArgs
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Inno Setup compiler failed with exit code $LASTEXITCODE!"
+}
 
 $compiledExe = Join-Path $ProjectRoot "dist\Jormungandr-Setup-v$Version-x64.exe"
 $targetExe = Join-Path $OutputDir "Jormungandr-Setup-v$Version-x64.exe"

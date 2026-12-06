@@ -35,7 +35,32 @@ class OpenJormungandrTerminalAction : AnAction(
         val project = e.project ?: return
         val toolWindowManager = ToolWindowManager.getInstance(project)
         val terminalWindow = toolWindowManager.getToolWindow("Terminal")
-        terminalWindow?.activate(null)
+        val basePath = project.basePath
+        val venvDir = basePath?.let { detectVirtualEnvPath(File(it)) }
+        terminalWindow?.activate {
+            if (venvDir != null && basePath != null) {
+                runCatching {
+                    val managerClass = Class.forName("org.jetbrains.plugins.terminal.TerminalToolWindowManager")
+                    val getInstance = managerClass.getMethod("getInstance", com.intellij.openapi.project.Project::class.java)
+                    val termManager = getInstance.invoke(null, project)
+                    val createShellWidget = managerClass.getMethod(
+                        "createShellWidget",
+                        String::class.java,
+                        String::class.java,
+                        Boolean::class.javaPrimitiveType,
+                        Boolean::class.javaPrimitiveType
+                    )
+                    val widget = createShellWidget.invoke(termManager, basePath, "Jörmungandr (${venvDir.name})", true, true)
+                    val isWin = System.getProperty("os.name").lowercase().contains("win")
+                    val activateCmd = if (isWin) {
+                        "& \"${File(venvDir, "Scripts/Activate.ps1").absolutePath}\""
+                    } else {
+                        "source \"${File(venvDir, "bin/activate").absolutePath}\""
+                    }
+                    widget.javaClass.getMethod("sendCommandToExecute", String::class.java).invoke(widget, activateCmd)
+                }
+            }
+        }
     }
 
     companion object {

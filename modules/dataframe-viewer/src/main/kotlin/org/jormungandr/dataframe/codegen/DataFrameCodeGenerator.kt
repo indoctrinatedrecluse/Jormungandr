@@ -1,5 +1,6 @@
 package org.jormungandr.dataframe.codegen
 
+import org.jormungandr.core.util.SecurityEscaper
 import org.jormungandr.dataframe.model.DataFrame
 import org.jormungandr.dataframe.model.DataTypeCategory
 
@@ -17,12 +18,13 @@ object DataFrameCodeGenerator {
                 val v = row.getOrNull(idx)
                 when (v) {
                     null -> "None"
-                    is String -> "\"${v.replace("\"", "\\\"")}\""
+                    is String -> "\"${SecurityEscaper.escapePythonString(v)}\""
                     is Boolean -> if (v) "True" else "False"
-                    else -> v.toString()
+                    is Number -> v.toString()
+                    else -> "\"${SecurityEscaper.escapePythonString(v.toString())}\""
                 }
             }
-            sb.append("    \"${col.name}\": [${values.joinToString(", ")}],\n")
+            sb.append("    \"${SecurityEscaper.escapePythonString(col.name)}\": [${values.joinToString(", ")}],\n")
         }
         sb.append("}\n\n")
         sb.append("df = pd.DataFrame(data)\n")
@@ -41,12 +43,13 @@ object DataFrameCodeGenerator {
                 val v = row.getOrNull(idx)
                 when (v) {
                     null -> "None"
-                    is String -> "\"${v.replace("\"", "\\\"")}\""
+                    is String -> "\"${SecurityEscaper.escapePythonString(v)}\""
                     is Boolean -> if (v) "True" else "False"
-                    else -> v.toString()
+                    is Number -> v.toString()
+                    else -> "\"${SecurityEscaper.escapePythonString(v.toString())}\""
                 }
             }
-            sb.append("    \"${col.name}\": [${values.joinToString(", ")}],\n")
+            sb.append("    \"${SecurityEscaper.escapePythonString(col.name)}\": [${values.joinToString(", ")}],\n")
         }
         sb.append("})\n")
         return sb.toString()
@@ -54,7 +57,9 @@ object DataFrameCodeGenerator {
 
     fun toSqlDdlAndInserts(df: DataFrame, tableName: String = df.name.ifBlank { "dataset" }, maxRows: Int = 100): String {
         val sb = StringBuilder()
-        val cleanName = tableName.replace(Regex("[^a-zA-Z0-9_]"), "_").lowercase()
+        val cleanName = SecurityEscaper.quoteSqlIdentifier(
+            tableName.replace(Regex("[^a-zA-Z0-9_]"), "_").lowercase().ifBlank { "dataset" }
+        )
 
         sb.append("CREATE TABLE IF NOT EXISTS $cleanName (\n")
         val colDefs = df.columns.map { col ->
@@ -66,21 +71,24 @@ object DataFrameCodeGenerator {
                 DataTypeCategory.BINARY -> "BYTEA"
                 else -> "TEXT"
             }
-            "    ${col.name.replace(" ", "_")} $sqlType"
+            val safeCol = SecurityEscaper.quoteSqlIdentifier(col.name.replace(" ", "_"))
+            "    $safeCol $sqlType"
         }
         sb.append(colDefs.joinToString(",\n"))
         sb.append("\n);\n\n")
 
         val displayRows = if (df.rowCount > maxRows) df.rows.take(maxRows) else df.rows
         if (displayRows.isNotEmpty()) {
-            val colNames = df.columns.joinToString(", ") { it.name.replace(" ", "_") }
+            val colNames = df.columns.joinToString(", ") {
+                SecurityEscaper.quoteSqlIdentifier(it.name.replace(" ", "_"))
+            }
             for (row in displayRows) {
                 val values = row.map { v ->
                     when (v) {
                         null -> "NULL"
                         is Number -> v.toString()
                         is Boolean -> if (v) "TRUE" else "FALSE"
-                        else -> "'${v.toString().replace("'", "''")}'"
+                        else -> "'${SecurityEscaper.escapeSqlStringLiteral(v.toString())}'"
                     }
                 }
                 sb.append("INSERT INTO $cleanName ($colNames) VALUES (${values.joinToString(", ")});\n")

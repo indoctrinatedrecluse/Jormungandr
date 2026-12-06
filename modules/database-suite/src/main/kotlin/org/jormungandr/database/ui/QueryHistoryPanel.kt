@@ -28,8 +28,9 @@ import java.awt.Toolkit
 import java.awt.datatransfer.StringSelection
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import javax.swing.*
 import javax.swing.border.EmptyBorder
 import javax.swing.event.DocumentEvent
@@ -44,7 +45,7 @@ class QueryHistoryPanel(
 ) : JPanel(BorderLayout()) {
 
     private val searchField = JBTextField(20)
-    private val timeFormat = SimpleDateFormat("HH:mm:ss")
+    private val timeFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault())
     private val tableModel = object : DefaultTableModel(
         arrayOf("Time", "Connection", "Duration", "Rows", "Status", "Query"), 0
     ) {
@@ -126,7 +127,7 @@ class QueryHistoryPanel(
         tableModel.rowCount = 0
         for (entry in currentEntries) {
             val status = if (entry.isSuccess) "✓ OK" else "✗ ERR"
-            val timeStr = timeFormat.format(Date(entry.timestamp))
+            val timeStr = timeFormat.format(Instant.ofEpochMilli(entry.timestamp))
             tableModel.addRow(arrayOf(
                 timeStr,
                 entry.connectionName,

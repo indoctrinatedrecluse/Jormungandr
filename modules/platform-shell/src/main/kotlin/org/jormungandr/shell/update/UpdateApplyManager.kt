@@ -14,6 +14,9 @@ private val LOG = logger<UpdateApplyManager>()
  */
 object UpdateApplyManager {
 
+    private const val MAX_ZIP_ENTRIES = 100_000
+    private const val MAX_UNCOMPRESSED_BYTES = 4L * 1024L * 1024L * 1024L
+
     /**
      * Unpacks patch or portable zip into staging directory (or launches installer executable directly),
      * spawns the detached updater/installer process, and gracefully exits the IDE.
@@ -24,12 +27,15 @@ object UpdateApplyManager {
 
             // 1. Direct Windows Installer Executable (.exe)
             if (packageFile.name.endsWith(".exe", ignoreCase = true)) {
+                if (!hasMagicHeader(packageFile, byteArrayOf('M'.code.toByte(), 'Z'.code.toByte()))) {
+                    LOG.error("Refusing to launch invalid .exe package: ${packageFile.absolutePath}")
+                    return false
+                }
                 LOG.info("Spawning detached turnkey installer: ${packageFile.absolutePath}")
                 val pb = ProcessBuilder(packageFile.absolutePath)
                 pb.directory(packageFile.parentFile ?: ideHome)
                 pb.start()
 
-                // Gracefully terminate current IDE instance
                 ApplicationManager.getApplication().invokeLater {
                     ApplicationManager.getApplication().exit(true, true, true)
                 }
@@ -37,6 +43,11 @@ object UpdateApplyManager {
             }
 
             // 2. Zip Archive (Delta Patch or Full Portable Distribution)
+            if (!hasMagicHeader(packageFile, byteArrayOf('P'.code.toByte(), 'K'.code.toByte()))) {
+                LOG.error("Refusing to extract non-ZIP package: ${packageFile.absolutePath}")
+                return false
+            }
+
             val stagingDir = File(ideHome, "update-staging")
             if (stagingDir.exists()) {
                 stagingDir.deleteRecursively()
@@ -49,12 +60,10 @@ object UpdateApplyManager {
             // Locate external updater script
             var updaterBat = File(ideHome, "bin/jormungandr-updater.bat")
             if (!updaterBat.exists()) {
-                // Check staging or installer fallback
                 val stagingBat = File(stagingDir, "files/bin/jormungandr-updater.bat")
                 if (stagingBat.exists()) {
                     updaterBat = stagingBat
                 } else {
-                    // Generate minimal fallback batch updater
                     updaterBat = File(stagingDir, "apply_update.bat")
                     createFallbackUpdater(updaterBat)
                 }
@@ -83,7 +92,6 @@ object UpdateApplyManager {
             pb.redirectErrorStream(true)
             pb.start()
 
-            // Gracefully terminate the current IDE instance
             ApplicationManager.getApplication().invokeLater {
                 ApplicationManager.getApplication().exit(true, true, true)
             }
@@ -94,19 +102,62 @@ object UpdateApplyManager {
         }
     }
 
-    private fun unzip(zipFile: File, destDir: File) {
+    private fun hasMagicHeader(file: File, expected: ByteArray): Boolean {
+        if (!file.exists() || file.length() < expected.size) return false
+        return runCatching {
+            file.inputStream().use { input ->
+                val buf = ByteArray(expected.size)
+                input.read(buf) == expected.size && buf.contentEquals(expected)
+            }
+        }.getOrDefault(false)
+    }
+
+    internal fun unzip(zipFile: File, destDir: File) {
+        val canonicalDestDir = destDir.canonicalFile
+        val canonicalDestPrefix = canonicalDestDir.path.let {
+            if (it.endsWith(File.separator)) it else it + File.separator
+        }
+
+        var entryCount = 0
+        var totalBytesWritten = 0L
+
         ZipFile(zipFile).use { zip ->
             val entries = zip.entries()
+            val buffer = ByteArray(16 * 1024)
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()
-                val targetFile = File(destDir, entry.name)
-                if (entry.isDirectory) {
-                    targetFile.mkdirs()
+                entryCount++
+                if (entryCount > MAX_ZIP_ENTRIES) {
+                    throw SecurityException("Zip archive exceeds maximum entry limit ($MAX_ZIP_ENTRIES).")
+                }
+
+                val targetFile = File(canonicalDestDir, entry.name)
+                val canonicalTarget = targetFile.canonicalFile
+                val targetPath = canonicalTarget.path
+
+                val isContained = if (entry.isDirectory) {
+                    targetPath == canonicalDestDir.path || targetPath.startsWith(canonicalDestPrefix)
                 } else {
-                    targetFile.parentFile?.mkdirs()
+                    targetPath.startsWith(canonicalDestPrefix)
+                }
+                if (!isContained) {
+                    throw SecurityException("Blocked Zip Slip entry outside destination directory: ${entry.name}")
+                }
+
+                if (entry.isDirectory) {
+                    canonicalTarget.mkdirs()
+                } else {
+                    canonicalTarget.parentFile?.mkdirs()
                     zip.getInputStream(entry).use { input ->
-                        FileOutputStream(targetFile).use { output ->
-                            input.copyTo(output)
+                        FileOutputStream(canonicalTarget).use { output ->
+                            var read: Int
+                            while (input.read(buffer).also { read = it } != -1) {
+                                totalBytesWritten += read
+                                if (totalBytesWritten > MAX_UNCOMPRESSED_BYTES) {
+                                    throw SecurityException("Zip archive exceeds maximum uncompressed size limit.")
+                                }
+                                output.write(buffer, 0, read)
+                            }
                         }
                     }
                 }
@@ -118,10 +169,11 @@ object UpdateApplyManager {
         batFile.writeText(
             """
             @echo off
-            set PID=%1
-            set TARGET=%~2
-            set STAGING=%~3
-            set RELAUNCH=%~4
+            setlocal
+            set "PID=%~1"
+            set "TARGET=%~2"
+            set "STAGING=%~3"
+            set "RELAUNCH=%~4"
 
             echo Waiting for Jormungandr (PID %PID%) to close...
             timeout /t 2 /nobreak >nul
@@ -139,9 +191,14 @@ object UpdateApplyManager {
             ) else (
                 xcopy /s /e /y "%STAGING%\*" "%TARGET%\"
             )
+            if errorlevel 1 (
+                echo Update copy failed! Staging preserved at "%STAGING%".
+                exit /b 1
+            )
 
             rd /s /q "%STAGING%" 2>nul
-            start "" "%RELAUNCH%"
+            if exist "%RELAUNCH%" start "" "%RELAUNCH%"
+            endlocal
             """.trimIndent()
         )
     }

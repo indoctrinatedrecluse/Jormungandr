@@ -5,6 +5,7 @@ import com.intellij.openapi.components.Service
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 /**
  * Application-wide service coordinating graphical plots across Jupyter, Matplotlib,
@@ -25,10 +26,27 @@ class PlotManagerService {
     private val _activeWebPlot = MutableStateFlow<WebPlotItem?>(null)
     val activeWebPlot: StateFlow<WebPlotItem?> = _activeWebPlot.asStateFlow()
 
+    companion object {
+        private const val MAX_CACHED_PLOTS = 50
+        @Volatile
+        private var testFallback: PlotManagerService? = null
+
+        fun getInstance(): PlotManagerService {
+            return ApplicationManager.getApplication()?.getService(PlotManagerService::class.java)
+                ?: (testFallback ?: PlotManagerService().also { testFallback = it })
+        }
+    }
+
     fun addPlot(plot: PlotItem) {
-        val current = _plots.value.toMutableList()
-        current.add(plot)
-        _plots.value = current
+        val evicted = mutableListOf<PlotItem>()
+        _plots.update { existing ->
+            val next = (existing + plot).toMutableList()
+            while (next.size > MAX_CACHED_PLOTS) {
+                evicted.add(next.removeAt(0))
+            }
+            next
+        }
+        evicted.forEach { runCatching { it.image.flush() } }
         _activePlot.value = plot
     }
 
@@ -37,18 +55,26 @@ class PlotManagerService {
     }
 
     fun removePlot(id: String) {
-        val current = _plots.value.toMutableList()
-        current.removeAll { it.id == id }
-        _plots.value = current
+        val removed = mutableListOf<PlotItem>()
+        _plots.update { existing ->
+            existing.filter { p ->
+                val keep = p.id != id
+                if (!keep) removed.add(p)
+                keep
+            }
+        }
+        removed.forEach { runCatching { it.image.flush() } }
         if (_activePlot.value?.id == id) {
-            _activePlot.value = current.lastOrNull()
+            _activePlot.value = _plots.value.lastOrNull()
         }
     }
 
     fun addWebPlot(plot: WebPlotItem) {
-        val current = _webPlots.value.toMutableList()
-        current.add(plot)
-        _webPlots.value = current
+        _webPlots.update { existing ->
+            val next = (existing + plot).toMutableList()
+            while (next.size > MAX_CACHED_PLOTS) next.removeAt(0)
+            next
+        }
         _activeWebPlot.value = plot
     }
 
@@ -57,11 +83,9 @@ class PlotManagerService {
     }
 
     fun removeWebPlot(id: String) {
-        val current = _webPlots.value.toMutableList()
-        current.removeAll { it.id == id }
-        _webPlots.value = current
+        _webPlots.update { existing -> existing.filter { it.id != id } }
         if (_activeWebPlot.value?.id == id) {
-            _activeWebPlot.value = current.lastOrNull()
+            _activeWebPlot.value = _webPlots.value.lastOrNull()
         }
     }
 
@@ -71,19 +95,11 @@ class PlotManagerService {
     }
 
     fun clearAll() {
+        val oldPlots = _plots.value
         _plots.value = emptyList()
+        oldPlots.forEach { runCatching { it.image.flush() } }
         _activePlot.value = null
         _webPlots.value = emptyList()
         _activeWebPlot.value = null
-    }
-
-    companion object {
-        @Volatile
-        private var testFallback: PlotManagerService? = null
-
-        fun getInstance(): PlotManagerService {
-            return ApplicationManager.getApplication()?.getService(PlotManagerService::class.java)
-                ?: (testFallback ?: PlotManagerService().also { testFallback = it })
-        }
     }
 }

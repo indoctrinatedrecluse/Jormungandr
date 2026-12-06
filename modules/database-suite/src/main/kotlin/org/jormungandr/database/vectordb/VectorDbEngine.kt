@@ -125,47 +125,82 @@ object VectorDbEngine {
         }
         for (i in 0 until dim) mean[i] /= documents.size.toFloat()
 
-        // Deterministic orthogonal projection vectors (approximating leading eigenvectors)
-        val proj1 = FloatArray(dim)
-        val proj2 = FloatArray(dim)
-        for (i in 0 until dim) {
-            proj1[i] = cos(i * 0.314f)
-            proj2[i] = sin(i * 0.518f)
+        // Compute covariance PCA top-2 orthogonal eigenvectors via Power Iteration + deflation
+        val n = documents.size
+        val centered = Array(n) { dIdx ->
+            val emb = documents[dIdx].embedding
+            DoubleArray(dim) { i -> ((if (i < emb.size) emb[i] else 0f) - mean[i]).toDouble() }
         }
 
+        val pc1 = computePrincipalComponent(centered, dim, exclude = null)
+        val pc2 = computePrincipalComponent(centered, dim, exclude = pc1)
+
         val points = mutableListOf<ProjectedPoint2D>()
-        for (doc in documents) {
+        for (dIdx in documents.indices) {
             var x = 0.0
             var y = 0.0
+            val c = centered[dIdx]
             for (i in 0 until dim) {
-                if (i < doc.embedding.size) {
-                    val centered = (doc.embedding[i] - mean[i]).toDouble()
-                    x += centered * proj1[i]
-                    y += centered * proj2[i]
-                }
+                x += c[i] * pc1[i]
+                y += c[i] * pc2[i]
             }
-            points.add(ProjectedPoint2D(document = doc, x = x, y = y, clusterId = doc.clusterId))
+            points.add(ProjectedPoint2D(document = documents[dIdx], x = x, y = y, clusterId = documents[dIdx].clusterId))
         }
 
         if (queryEmbedding != null && queryEmbedding.isNotEmpty()) {
             var qx = 0.0
             var qy = 0.0
             for (i in 0 until minOf(dim, queryEmbedding.size)) {
-                val centered = (queryEmbedding[i] - mean[i]).toDouble()
-                qx += centered * proj1[i]
-                qy += centered * proj2[i]
+                val c = (queryEmbedding[i] - mean[i]).toDouble()
+                qx += c * pc1[i]
+                qy += c * pc2[i]
             }
             val dummyDoc = VectorDocument("query", "Active Query", mapOf("type" to "query"))
             points.add(ProjectedPoint2D(document = dummyDoc, x = qx, y = qy, clusterId = -1, isQuery = true))
         }
 
-        // Normalize points to [-1.0 .. 1.0] bounding box
         val maxX = points.maxOfOrNull { abs(it.x) }?.coerceAtLeast(1e-5) ?: 1.0
         val maxY = points.maxOfOrNull { abs(it.y) }?.coerceAtLeast(1e-5) ?: 1.0
 
         return points.map {
             it.copy(x = it.x / maxX, y = it.y / maxY)
         }
+    }
+
+    private fun computePrincipalComponent(
+        centered: Array<DoubleArray>,
+        dim: Int,
+        exclude: DoubleArray?
+    ): DoubleArray {
+        var v = DoubleArray(dim) { i -> cos((i + 1) * 0.73) }
+        exclude?.let { ex ->
+            val dot = v.indices.sumOf { i -> v[i] * ex[i] }
+            for (i in 0 until dim) v[i] -= dot * ex[i]
+        }
+        v = normalizeD(v)
+
+        repeat(25) {
+            val next = DoubleArray(dim)
+            for (row in centered) {
+                var proj = 0.0
+                for (i in 0 until dim) proj += row[i] * v[i]
+                for (i in 0 until dim) next[i] += proj * row[i]
+            }
+            exclude?.let { ex ->
+                val dot = next.indices.sumOf { i -> next[i] * ex[i] }
+                for (i in 0 until dim) next[i] -= dot * ex[i]
+            }
+            val nrm = sqrt(next.sumOf { it * it })
+            if (nrm < 1e-10) return v
+            for (i in 0 until dim) next[i] /= nrm
+            v = next
+        }
+        return v
+    }
+
+    private fun normalizeD(v: DoubleArray): DoubleArray {
+        val nrm = sqrt(v.sumOf { it * it }).coerceAtLeast(1e-12)
+        return DoubleArray(v.size) { v[it] / nrm }
     }
 
     /**
@@ -197,7 +232,8 @@ object VectorDbEngine {
                     }
                     val chunkStr = trimmed.substring(start, splitPoint).trim()
                     if (chunkStr.isNotEmpty()) chunks.add(chunkStr)
-                    start = maxOf(splitPoint - chunkOverlap, start + 1)
+                    if (splitPoint >= trimmed.length) break
+                    start = maxOf(splitPoint - chunkOverlap.coerceIn(0, maxOf(chunkSize - 1, 0)), start + 1)
                 }
                 chunks.mapIndexed { idx, c ->
                     ChunkResult(idx + 1, c, tokenCount = estimateTokens(c), characterCount = c.length)
@@ -207,11 +243,12 @@ object VectorDbEngine {
                 val words = trimmed.split(Regex("\\s+"))
                 val chunks = mutableListOf<String>()
                 val wordsPerChunk = maxOf(chunkSize / 4, 10)
-                val overlapWords = maxOf(chunkOverlap / 4, 2)
+                val overlapWords = maxOf(chunkOverlap / 4, 2).coerceAtMost(wordsPerChunk - 1)
                 var idx = 0
                 while (idx < words.size) {
                     val end = minOf(idx + wordsPerChunk, words.size)
                     chunks.add(words.subList(idx, end).joinToString(" "))
+                    if (end >= words.size) break
                     idx = maxOf(end - overlapWords, idx + 1)
                 }
                 chunks.mapIndexed { i, c ->

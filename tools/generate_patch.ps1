@@ -2,8 +2,8 @@ param(
     [string]$BaselineZip,
     [string]$BaselineDir,
     [string]$TargetDir,
-    [string]$FromVersion = "1.5.0",
-    [string]$ToVersion = "1.6.0",
+    [string]$FromVersion = "1.6.0",
+    [string]$ToVersion = "1.7.0",
     [string]$OutputDir
 )
 
@@ -35,6 +35,9 @@ try {
             $tempBaselineZip = Join-Path $tempDir "baseline.zip"
             Copy-Item -Path $BaselineZip -Destination $tempBaselineZip -Force
             & 7z x -y -mmt=8 $tempBaselineZip "-o$baselineExtractDir" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "7z extraction failed for $tempBaselineZip (exit code: $LASTEXITCODE)"
+            }
             Remove-Item -Path $tempBaselineZip -Force -ErrorAction SilentlyContinue
             $innerDir = Get-ChildItem -Path $baselineExtractDir -Directory | Select-Object -First 1
             if ($innerDir -and (Test-Path (Join-Path $innerDir.FullName "bin"))) {
@@ -46,6 +49,9 @@ try {
             Write-Error "Baseline archive or directory not found: $BaselineZip"
         }
     }
+
+    $BaselineDir = (Resolve-Path $BaselineDir).Path.TrimEnd('\', '/')
+    $TargetDir = (Resolve-Path $TargetDir).Path.TrimEnd('\', '/')
 
     Write-Host "Baseline Directory: $BaselineDir" -ForegroundColor Gray
     Write-Host "Target Directory:   $TargetDir" -ForegroundColor Gray
@@ -109,13 +115,14 @@ try {
     Write-Host "Delta Summary:" -ForegroundColor Yellow
     Write-Host "  Added/Modified files: $($addedOrModified.Count)" -ForegroundColor Green
     Write-Host "  Deleted files:        $($deletions.Count)" -ForegroundColor Red
-    # Ensure jormungandr-version.txt markers exist in patch payload
-    Set-Content -Path (Join-Path $patchFilesDir "jormungandr-version.txt") -Value "$ToVersion" -Encoding UTF8 -Force
+    # Ensure jormungandr-version.txt markers exist in patch payload (UTF-8 without BOM)
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText((Join-Path $patchFilesDir "jormungandr-version.txt"), "$ToVersion", $utf8NoBom)
     $patchBin = Join-Path $patchFilesDir "bin"
     New-Item -ItemType Directory -Path $patchBin -Force | Out-Null
-    Set-Content -Path (Join-Path $patchBin "jormungandr-version.txt") -Value "$ToVersion" -Encoding UTF8 -Force
+    [System.IO.File]::WriteAllText((Join-Path $patchBin "jormungandr-version.txt"), "$ToVersion", $utf8NoBom)
 
-    # 5. Write patch-plan.json
+    # 5. Write patch-plan.json (UTF-8 without BOM)
     $plan = @{
         formatVersion = 1
         fromVersion = $FromVersion
@@ -125,7 +132,7 @@ try {
         deletions = $deletions
     }
     $planJson = $plan | ConvertTo-Json -Depth 5
-    Set-Content -Path (Join-Path $patchStagingDir "patch-plan.json") -Value $planJson -Encoding UTF8
+    [System.IO.File]::WriteAllText((Join-Path $patchStagingDir "patch-plan.json"), $planJson, $utf8NoBom)
 
     # 6. Compress patch package into zip
     $patchZipName = "Jormungandr-Patch-v$FromVersion-to-v$ToVersion.zip"
@@ -141,6 +148,9 @@ try {
     [System.IO.Directory]::SetCurrentDirectory($patchStagingDir)
     try {
         & 7z a -tzip -mx=7 -mmt=8 $tempPatchZip "*" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "7z compression failed for $tempPatchZip (exit code: $LASTEXITCODE)"
+        }
     } finally {
         [System.IO.Directory]::SetCurrentDirectory($prevDir)
         Pop-Location

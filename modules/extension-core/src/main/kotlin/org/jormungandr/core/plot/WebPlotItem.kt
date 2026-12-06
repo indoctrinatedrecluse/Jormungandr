@@ -44,9 +44,12 @@ data class WebPlotItem(
      * Saves the plot as a temporary or target standalone HTML file ready to be opened in any web browser.
      */
     fun exportHtmlFile(targetFile: File? = null): File {
+        val isTemp = targetFile == null
         val file = targetFile ?: File.createTempFile("jormungandr_web_plot_${id.take(8)}_", ".html")
         file.writeText(ensureCompleteHtml(htmlContent, title), Charsets.UTF_8)
-        file.deleteOnExit()
+        if (isTemp) {
+            file.deleteOnExit()
+        }
         return file
     }
 
@@ -63,8 +66,11 @@ data class WebPlotItem(
         }
 
         fun ensureCompleteHtml(snippetOrHtml: String, pageTitle: String = "Jörmungandr Interactive Plot"): String {
-            val trimmed = snippetOrHtml.trim()
-            if (trimmed.startsWith("<!DOCTYPE html>", ignoreCase = true) || trimmed.startsWith("<html>", ignoreCase = true)) {
+            val trimmed = snippetOrHtml.trimStart('\uFEFF').trim()
+            val strippedComments = trimmed.replace(Regex("^(?:<!--.*?-->\\s*)+", RegexOption.DOT_MATCHES_ALL), "")
+            if (strippedComments.startsWith("<!DOCTYPE html>", ignoreCase = true) ||
+                strippedComments.startsWith("<html", ignoreCase = true)
+            ) {
                 return snippetOrHtml
             }
             return """
@@ -98,6 +104,7 @@ data class WebPlotItem(
                 .replace("<", "&lt;")
                 .replace(">", "&gt;")
                 .replace("\"", "&quot;")
+                .replace("'", "&#39;")
         }
     }
 }

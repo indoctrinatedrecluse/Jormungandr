@@ -39,7 +39,7 @@ class JuliaStudioPanel(
     private val engine: JuliaReplEngine = JuliaReplEngine()
 ) : JPanel(BorderLayout()) {
 
-    private val consoleArea = JBTextArea().apply {
+    private val consoleArea = JTextPane().apply {
         isEditable = false
         font = Font("Consolas", Font.PLAIN, 13)
         background = Color(24, 24, 24)
@@ -80,7 +80,7 @@ class JuliaStudioPanel(
         }
 
         val leftControls = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply { isOpaque = false }
-        leftControls.add(JBLabel("<b>🔴🟢🟣 Julia Studio</b>"))
+        leftControls.add(JBLabel("<html><b>🔴🟢🟣 Julia Studio</b></html>"))
         leftControls.add(createPill(versionBadge, Color(156, 39, 176)))
         leftControls.add(createPill(projectBadge, Color(33, 150, 243)))
 
@@ -149,7 +149,7 @@ class JuliaStudioPanel(
         }
 
         val rightHeader = JPanel(BorderLayout()).apply {
-            val title = JBLabel("<b>Scientific Package Manager & Snippets</b>")
+            val title = JBLabel("<html><b>Scientific Package Manager &amp; Snippets</b></html>")
             add(title, BorderLayout.NORTH)
         }
 
@@ -268,23 +268,40 @@ class JuliaStudioPanel(
     }
 
     private fun populatePackageList() {
-        val packages = listOf(
-            Triple("DataFrames.jl", "Data Processing", "Ready"),
-            Triple("Plots.jl", "Visualization", "Ready"),
-            Triple("DifferentialEquations.jl", "Numerics & ODE", "Ready"),
-            Triple("Flux.jl", "Deep Learning", "Ready"),
-            Triple("CSV.jl", "I/O", "Ready"),
-            Triple("LinearAlgebra", "Base Math", "Ready"),
-            Triple("BenchmarkTools.jl", "Performance", "Ready")
+        packageTableModel.rowCount = 0
+        val pkgs = engine.installationInfo.installedPackages
+        if (pkgs.isEmpty()) {
+            packageTableModel.addRow(arrayOf(
+                if (engine.installationInfo.isAvailable) "(No dependencies in active project)" else "(Julia runtime unavailable)",
+                "Environment",
+                if (engine.installationInfo.isAvailable) "Ready" else "Unavailable"
+            ))
+            return
+        }
+        val knownCategories = mapOf(
+            "DataFrames" to "Data Processing",
+            "Plots" to "Visualization",
+            "Makie" to "Visualization",
+            "DifferentialEquations" to "Numerics & ODE",
+            "Flux" to "Deep Learning",
+            "CSV" to "I/O",
+            "LinearAlgebra" to "Base Math",
+            "BenchmarkTools" to "Performance"
         )
-        for (pkg in packages) {
-            packageTableModel.addRow(arrayOf(pkg.first, pkg.second, pkg.third))
+        for (pkg in pkgs.sorted()) {
+            val cat = knownCategories[pkg] ?: "Pkg Dependency"
+            packageTableModel.addRow(arrayOf(pkg, cat, "Installed"))
         }
     }
 
     private fun appendToConsole(text: String, color: Color) {
-        consoleArea.append(text)
-        consoleArea.caretPosition = consoleArea.document.length
+        val doc = consoleArea.styledDocument
+        val attrs = javax.swing.text.SimpleAttributeSet()
+        javax.swing.text.StyleConstants.setForeground(attrs, color)
+        runCatching {
+            doc.insertString(doc.length, text, attrs)
+            consoleArea.caretPosition = doc.length
+        }
     }
 
     private fun createPill(label: JBLabel, color: Color): JPanel {

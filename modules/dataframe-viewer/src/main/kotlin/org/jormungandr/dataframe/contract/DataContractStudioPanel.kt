@@ -70,12 +70,12 @@ class DataContractStudioPanel(
     private fun setupUI() {
         // 1. Top Bar
         val topPanel = JPanel(BorderLayout()).apply {
-            border = CompoundBorder(LineBorder(Color(220, 220, 220), 1), EmptyBorder(8, 12, 8, 12))
-            background = Color(245, 245, 245)
+            border = CompoundBorder(LineBorder(com.intellij.ui.JBColor(Color(220, 220, 220), Color(65, 68, 75)), 1), EmptyBorder(8, 12, 8, 12))
+            background = com.intellij.ui.JBColor(Color(245, 245, 245), Color(43, 45, 48))
         }
 
         val leftHeader = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply { isOpaque = false }
-        leftHeader.add(JBLabel("<b>Data Contract Studio</b>"))
+        leftHeader.add(JBLabel("<html><b>Data Contract Studio</b></html>"))
         leftHeader.add(createPill(passCountBadge, Color(133, 153, 0)))
         leftHeader.add(createPill(failCountBadge, Color(211, 54, 130)))
         leftHeader.add(createPill(passRateBadge, Color(38, 139, 210)))

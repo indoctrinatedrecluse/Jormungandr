@@ -68,8 +68,9 @@ class LicenseLockOverlay(
         card.add(titleLabel)
         card.add(Box.createVerticalStrut(6))
 
+        val safeExtName = org.jormungandr.core.util.SecurityEscaper.escapeHtml(extensionName)
         val subLabel = JLabel("<html><center style='width: 320px; color: #64748b; font-size: 11px;'>" +
-                "<b>$extensionName</b> is a proprietary component of the Jörmungandr Professional Data Suite. " +
+                "<b>$safeExtName</b> is a proprietary component of the Jörmungandr Professional Data Suite. " +
                 "Activate a valid User, Developer, or Admin license to unlock complete functionality." +
                 "</center></html>").apply {
             alignmentX = Component.CENTER_ALIGNMENT

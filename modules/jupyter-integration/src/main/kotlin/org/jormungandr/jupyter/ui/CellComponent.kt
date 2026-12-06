@@ -29,7 +29,9 @@ import java.awt.event.KeyAdapter
 import java.awt.event.KeyEvent
 import java.io.ByteArrayInputStream
 import java.io.File
-import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.*
 import javax.imageio.ImageIO
 import javax.swing.*
@@ -424,6 +426,7 @@ class CellComponent(
         SwingUtilities.invokeLater {
             cell.outputs.add(stream)
             val lineLabel = JBLabel(stripAnsi(stream.text)).apply {
+                putClientProperty("html.disable", true)
                 font = Font("Consolas", Font.PLAIN, 12)
                 foreground = if (stream.name == "stderr") Color(220, 50, 47) else getForegroundColor()
             }
@@ -811,12 +814,13 @@ class CellComponent(
     }
 
     private fun buildPlotlyHtmlFromJson(jsonString: String): String {
+        val safeJson = org.jormungandr.core.util.SecurityEscaper.escapeJsonForHtmlScript(jsonString)
         return """
             <div id="plotly-div" style="width:100%;height:100%;min-height:360px;"></div>
             <script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
             <script>
             (function() {
-                var fig = $jsonString;
+                var fig = $safeJson;
                 Plotly.newPlot('plotly-div', fig.data || [], fig.layout || {}, fig.config || {responsive: true});
             })();
             </script>
@@ -824,6 +828,7 @@ class CellComponent(
     }
 
     private fun buildVegaHtmlFromJson(jsonString: String): String {
+        val safeJson = org.jormungandr.core.util.SecurityEscaper.escapeJsonForHtmlScript(jsonString)
         return """
             <div id="vis" style="width:100%;height:100%;min-height:360px;"></div>
             <script src="https://cdn.jsdelivr.net/npm/vega@5"></script>
@@ -831,7 +836,7 @@ class CellComponent(
             <script src="https://cdn.jsdelivr.net/npm/vega-embed@6"></script>
             <script>
             (function() {
-                var spec = $jsonString;
+                var spec = $safeJson;
                 vegaEmbed('#vis', spec, {mode: "vega-lite"}).catch(console.warn);
             })();
             </script>
@@ -926,6 +931,7 @@ class CellComponent(
     }
 
     private fun formatTableHtml(tableHtml: String): String {
+        val sanitized = org.jormungandr.core.util.SecurityEscaper.sanitizeRichOutputHtml(tableHtml)
         return """
             <html>
             <head>
@@ -938,7 +944,7 @@ class CellComponent(
             </style>
             </head>
             <body>
-            $tableHtml
+            $sanitized
             </body>
             </html>
         """.trimIndent()
@@ -971,7 +977,7 @@ class CellComponent(
         commentsPanel.add(header)
 
         // List each comment thread
-        val sdf = SimpleDateFormat("MMM dd, yyyy HH:mm", Locale.getDefault())
+        val sdf = DateTimeFormatter.ofPattern("MMM dd, yyyy HH:mm", Locale.getDefault()).withZone(ZoneId.systemDefault())
         for (comment in cell.comments) {
             val card = JPanel().apply {
                 layout = BoxLayout(this, BoxLayout.Y_AXIS)
@@ -985,7 +991,7 @@ class CellComponent(
 
             // Top row: Author, Date, Resolve Checkbox
             val metaRow = JPanel(BorderLayout()).apply { isOpaque = false }
-            val authorLabel = JLabel("${comment.author} · ${sdf.format(Date(comment.timestamp))}").apply {
+            val authorLabel = JLabel("${comment.author} · ${sdf.format(Instant.ofEpochMilli(comment.timestamp))}").apply {
                 font = font.deriveFont(Font.BOLD, 11f)
                 foreground = if (comment.resolved) Color.GRAY else getForegroundColor()
             }
@@ -1028,11 +1034,15 @@ class CellComponent(
                     val repPanel = JPanel(BorderLayout()).apply {
                         isOpaque = false
                         border = EmptyBorder(3, 8, 3, 0)
-                        val repMeta = JLabel("${reply.author} (${sdf.format(Date(reply.timestamp))}):").apply {
+                        val repMeta = JLabel("${reply.author} (${sdf.format(Instant.ofEpochMilli(reply.timestamp))}):").apply {
+                            putClientProperty("html.disable", true)
                             font = font.deriveFont(Font.BOLD, 10.5f)
                             foreground = getAccentColor()
                         }
-                        val repText = JLabel(reply.text).apply { font = font.deriveFont(Font.PLAIN, 11f) }
+                        val repText = JLabel(reply.text).apply {
+                            putClientProperty("html.disable", true)
+                            font = font.deriveFont(Font.PLAIN, 11f)
+                        }
                         add(repMeta, BorderLayout.NORTH)
                         add(repText, BorderLayout.CENTER)
                     }

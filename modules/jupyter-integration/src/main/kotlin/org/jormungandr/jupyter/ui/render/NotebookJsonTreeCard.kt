@@ -288,7 +288,8 @@ class NotebookJsonTreeCard(
             val data = node.userObject as? JsonNodeData ?: return comp
 
             comp.font = Font("Consolas", Font.PLAIN, 12)
-            val keyPrefix = if (data.key != null) "<b style=\"color:#2563eb;\">${data.key}</b>: " else ""
+            val esc = org.jormungandr.core.util.SecurityEscaper::escapeHtml
+            val keyPrefix = if (data.key != null) "<b style=\"color:#2563eb;\">${esc(data.key)}</b>: " else ""
 
             val valueHtml = when {
                 data.element.isJsonObject -> "<span style=\"color:#64748b;\">{ ${data.element.asJsonObject.size()} fields }</span>"
@@ -297,13 +298,13 @@ class NotebookJsonTreeCard(
                 data.element.isJsonPrimitive -> {
                     val prim = data.element.asJsonPrimitive
                     when {
-                        prim.isString -> "<span style=\"color:#16a34a;\">\"${prim.asString}\"</span>"
-                        prim.isNumber -> "<span style=\"color:#d97706;\">${prim.asNumber}</span>"
+                        prim.isString -> "<span style=\"color:#16a34a;\">\"${esc(prim.asString)}\"</span>"
+                        prim.isNumber -> "<span style=\"color:#d97706;\">${esc(prim.asNumber.toString())}</span>"
                         prim.isBoolean -> "<span style=\"color:#7c3aed; font-weight:bold;\">${prim.asBoolean}</span>"
-                        else -> "<span style=\"color:#0f172a;\">${prim.asString}</span>"
+                        else -> "<span style=\"color:#0f172a;\">${esc(prim.asString)}</span>"
                     }
                 }
-                else -> data.element.toString()
+                else -> esc(data.element.toString())
             }
 
             comp.text = "<html>$keyPrefix$valueHtml</html>"

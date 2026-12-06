@@ -189,8 +189,10 @@ class ModelCheckpointViewerPanel(
     }
 
     private fun generateLoadingCode(): String {
-        val fileName = checkpointFile.name
-        val safePath = checkpointFile.absolutePath.replace("\\", "/")
+        val fileName = checkpointFile.name.replace("\n", " ").replace("\r", " ")
+        val safePath = org.jormungandr.core.util.SecurityEscaper.escapePythonString(
+            checkpointFile.absolutePath.replace("\\", "/")
+        )
 
         return """
             # ==============================================================================
@@ -259,12 +261,67 @@ class ModelCheckpointViewerPanel(
     private fun formatNumber(n: Long): String = "%,d".format(n)
 
     /**
-     * Canvas rendering a visual layered DAG of the neural network architecture.
+     * Canvas rendering a dynamic layered DAG grouped directly from the parsed checkpoint tensors.
      */
     private class NeuralGraphCanvas(private val tensors: List<TensorMetadata>) : JPanel() {
+
+        private data class StageBlock(
+            val title: String,
+            val subtitle: String,
+            val accent: Color
+        )
+
+        private val stageBlocks: List<StageBlock> = buildStageBlocks(tensors)
+
         init {
-            preferredSize = Dimension(780, 500)
+            val height = maxOf(420, 60 + stageBlocks.size * 68)
+            preferredSize = Dimension(820, height)
             background = Color(253, 246, 227)
+        }
+
+        private fun buildStageBlocks(allTensors: List<TensorMetadata>): List<StageBlock> {
+            if (allTensors.isEmpty()) return emptyList()
+
+            val palette = mapOf(
+                "Embedding Layer" to Color(38, 139, 210),
+                "Self-Attention" to Color(42, 161, 152),
+                "MLP Feed-Forward" to Color(181, 137, 0),
+                "Layer Normalization" to Color(108, 113, 196),
+                "Convolutional" to Color(203, 75, 22),
+                "Output / Prediction Head" to Color(220, 50, 47),
+                "Bias Vector" to Color(133, 153, 0)
+            )
+
+            // Group tensors by structural prefix (e.g. model.layers.0, conv1, encoder, etc.) in traversal order
+            val grouped = linkedMapOf<String, MutableList<TensorMetadata>>()
+            for (t in allTensors) {
+                val parts = t.name.split('.', '/')
+                val groupKey = when {
+                    parts.size >= 3 && parts[2].toIntOrNull() != null -> parts.take(3).joinToString(".")
+                    parts.size >= 2 && parts[1].toIntOrNull() != null -> parts.take(2).joinToString(".")
+                    parts.size >= 2 -> parts.first()
+                    else -> t.layerType
+                }
+                grouped.getOrPut(groupKey) { mutableListOf() }.add(t)
+            }
+
+            return grouped.entries.take(18).map { (groupName, groupTensors) ->
+                val params = groupTensors.sumOf { it.parameterCount }
+                val primaryType = groupTensors.groupingBy { it.layerType }.eachCount().maxByOrNull { it.value }?.key
+                    ?: "Linear / Weight Tensor"
+                val accent = palette[primaryType] ?: Color(88, 110, 117)
+                val paramStr = when {
+                    params >= 1_000_000L -> String.format(java.util.Locale.ROOT, "%.2fM", params / 1_000_000.0)
+                    params >= 1_000L -> String.format(java.util.Locale.ROOT, "%.1fK", params / 1_000.0)
+                    else -> "$params"
+                }
+                val shapePreview = groupTensors.firstOrNull()?.shape?.joinToString("x", "[", "]") ?: "[]"
+                StageBlock(
+                    title = "$groupName  (${groupTensors.size} tensor${if (groupTensors.size == 1) "" else "s"})",
+                    subtitle = "$primaryType • $paramStr params • sample shape $shapePreview",
+                    accent = accent
+                )
+            }
         }
 
         override fun paintComponent(g: Graphics) {
@@ -272,63 +329,57 @@ class ModelCheckpointViewerPanel(
             val g2 = g as? Graphics2D ?: return
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
 
-            val blocks = listOf(
-                "Input Embeddings & Tokens" to Color(38, 139, 210),
-                "RMS / LayerNorm 1" to Color(108, 113, 196),
-                "Multi-Head Self-Attention (Q, K, V)" to Color(42, 161, 152),
-                "Residual Connection (+)" to Color(133, 153, 0),
-                "RMS / LayerNorm 2" to Color(108, 113, 196),
-                "MLP SwiGLU / Feed-Forward" to Color(181, 137, 0),
-                "Residual Connection (+)" to Color(133, 153, 0),
-                "Final Norm & LM Output Head" to Color(220, 50, 47)
-            )
-
             val startX = 40
-            val blockWidth = 260
-            val blockHeight = 42
+            val blockWidth = 360
+            val blockHeight = 50
             val gapY = 18
 
-            var currentY = 30
-            for (i in blocks.indices) {
-                val (label, color) = blocks[i]
+            if (stageBlocks.isEmpty()) {
+                g2.color = Color(88, 110, 117)
+                g2.font = font.deriveFont(Font.BOLD, 13f)
+                g2.drawString("No layer tensors could be parsed from this checkpoint.", 40, 60)
+                return
+            }
 
-                // Draw connector line
+            var currentY = 30
+            for (i in stageBlocks.indices) {
+                val block = stageBlocks[i]
+
                 if (i > 0) {
                     g2.color = Color(180, 175, 160)
                     g2.stroke = BasicStroke(2f)
-                    g2.drawLine(startX + blockWidth / 2, currentY - gapY, startX + blockWidth / 2, currentY)
-                    // Arrowhead
                     val ax = startX + blockWidth / 2
-                    val ay = currentY
-                    g2.fillPolygon(intArrayOf(ax - 4, ax + 4, ax), intArrayOf(ay - 6, ay - 6, ay), 3)
+                    g2.drawLine(ax, currentY - gapY, ax, currentY)
+                    g2.fillPolygon(intArrayOf(ax - 4, ax + 4, ax), intArrayOf(currentY - 6, currentY - 6, currentY), 3)
                 }
 
-                // Draw block card
                 g2.color = Color.WHITE
                 g2.fillRoundRect(startX, currentY, blockWidth, blockHeight, 8, 8)
-                g2.color = color
+                g2.color = block.accent
                 g2.stroke = BasicStroke(1.5f)
                 g2.drawRoundRect(startX, currentY, blockWidth, blockHeight, 8, 8)
-
-                // Fill color pill on left
                 g2.fillRoundRect(startX, currentY, 8, blockHeight, 8, 8)
 
-                // Draw text
                 g2.color = Color(7, 54, 66)
                 g2.font = font.deriveFont(Font.BOLD, 11.5f)
-                g2.drawString(label, startX + 16, currentY + 26)
+                g2.drawString(block.title, startX + 16, currentY + 21)
+
+                g2.color = Color(88, 110, 117)
+                g2.font = font.deriveFont(Font.PLAIN, 10.5f)
+                g2.drawString(block.subtitle, startX + 16, currentY + 38)
 
                 currentY += blockHeight + gapY
             }
 
-            // Draw side telemetry notes
-            val noteX = startX + blockWidth + 50
+            val noteX = startX + blockWidth + 40
             g2.color = Color(88, 110, 117)
+            g2.font = font.deriveFont(Font.BOLD, 12f)
+            g2.drawString("Checkpoint Graph Telemetry", noteX, 45)
             g2.font = font.deriveFont(Font.PLAIN, 11f)
-            g2.drawString("Layer Architecture Flow Diagram", noteX, 45)
-            g2.drawString("• Feed-forward pipeline with residual additions", noteX, 70)
-            g2.drawString("• Quantization-ready zero-copy tensor buffers", noteX, 90)
-            g2.drawString("• Total weight tensors indexed: ${tensors.size}", noteX, 110)
+            g2.drawString("• Weight tensors indexed: ${tensors.size}", noteX, 70)
+            g2.drawString("• Parameter groups shown: ${stageBlocks.size}", noteX, 90)
+            val totalP = tensors.sumOf { it.parameterCount }
+            g2.drawString("• Total parameters: %,d".format(java.util.Locale.ROOT, totalP), noteX, 110)
         }
     }
 }

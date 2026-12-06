@@ -86,22 +86,35 @@ object DataContractEngine {
                 )
             }
             ExpectationType.REGEX_MATCH -> {
-                val regex = runCatching { Regex(exp.regexPattern ?: ".*") }.getOrElse { Regex(".*") }
-                val violations = values.count { v ->
-                    val s = v?.toString() ?: ""
-                    !regex.matches(s)
+                val patternStr = exp.regexPattern ?: ""
+                val regex = runCatching { Regex(patternStr) }.getOrNull()
+                if (regex == null) {
+                    ExpectationEvaluationResult(
+                        expectation = exp,
+                        status = EvaluationStatus.FAILED,
+                        observedSummary = "Invalid regex pattern",
+                        violationCount = totalRows,
+                        totalCount = totalRows,
+                        failureRate = 1.0,
+                        message = "Invalid regular expression pattern: '${exp.regexPattern}'"
+                    )
+                } else {
+                    val violations = values.count { v ->
+                        val s = v?.toString() ?: ""
+                        !regex.matches(s)
+                    }
+                    val rate = violations.toDouble() / totalRows
+                    val passed = (violations == 0)
+                    ExpectationEvaluationResult(
+                        expectation = exp,
+                        status = if (passed) EvaluationStatus.PASSED else EvaluationStatus.FAILED,
+                        observedSummary = "$violations pattern mismatches",
+                        violationCount = violations,
+                        totalCount = totalRows,
+                        failureRate = rate,
+                        message = if (passed) "All values match regex pattern '${exp.regexPattern}'." else "$violations values do not match pattern."
+                    )
                 }
-                val rate = violations.toDouble() / totalRows
-                val passed = (violations == 0)
-                ExpectationEvaluationResult(
-                    expectation = exp,
-                    status = if (passed) EvaluationStatus.PASSED else EvaluationStatus.FAILED,
-                    observedSummary = "$violations pattern mismatches",
-                    violationCount = violations,
-                    totalCount = totalRows,
-                    failureRate = rate,
-                    message = if (passed) "All values match regex pattern '${exp.regexPattern}'." else "$violations values do not match pattern."
-                )
             }
             ExpectationType.ALLOWED_SET -> {
                 val allowed = exp.allowedValues?.toSet() ?: emptySet()
@@ -157,6 +170,7 @@ object DataContractEngine {
      * Generates executable Pandera schema code from a contract suite.
      */
     fun exportToPandera(suite: DataContractSuite): String {
+        val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
         val sb = StringBuilder()
         sb.append("# ==============================================================================\n")
         sb.append("# Jörmungandr Data Contract Suite - Pandera Schema Export\n")
@@ -166,7 +180,7 @@ object DataContractEngine {
 
         val byCol = suite.expectations.groupBy { it.column }
         for ((colName, exps) in byCol) {
-            sb.append("    \"$colName\": pa.Column(\n")
+            sb.append("    \"${escPy(colName)}\": pa.Column(\n")
             val checks = mutableListOf<String>()
             var nullable = true
             for (e in exps) {
@@ -177,8 +191,8 @@ object DataContractEngine {
                         val max = e.maxVal ?: "float('inf')"
                         checks.add("Check.in_range($min, $max)")
                     }
-                    ExpectationType.REGEX_MATCH -> checks.add("Check.str_matches(r\"${e.regexPattern}\")")
-                    ExpectationType.ALLOWED_SET -> checks.add("Check.isin([${e.allowedValues?.joinToString(", ") { "\"$it\"" }}])")
+                    ExpectationType.REGEX_MATCH -> checks.add("Check.str_matches(\"${escPy(e.regexPattern ?: ".*")}\")")
+                    ExpectationType.ALLOWED_SET -> checks.add("Check.isin([${e.allowedValues?.joinToString(", ") { "\"${escPy(it)}\"" } ?: ""}])")
                     ExpectationType.UNIQUE_RATIO -> checks.add("# Check: unique_ratio >= ${e.minUniqueRatio}")
                     ExpectationType.DATA_TYPE -> {}
                 }
@@ -197,34 +211,36 @@ object DataContractEngine {
      * Generates executable Great Expectations suite code from a contract suite.
      */
     fun exportToGreatExpectations(suite: DataContractSuite): String {
+        val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
         val sb = StringBuilder()
         sb.append("# ==============================================================================\n")
         sb.append("# Jörmungandr Data Contract Suite - Great Expectations Export\n")
         sb.append("# ==============================================================================\n")
         sb.append("import great_expectations as gx\n\n")
         sb.append("context = gx.get_context()\n")
-        sb.append("suite = context.suites.add(gx.ExpectationSuite(name=\"${suite.suiteName}\"))\n\n")
+        sb.append("suite = context.suites.add(gx.ExpectationSuite(name=\"${escPy(suite.suiteName)}\"))\n\n")
 
         for (e in suite.expectations) {
+            val safeCol = escPy(e.column)
             when (e.type) {
                 ExpectationType.NOT_NULL -> {
-                    sb.append("suite.add_expectation(gx.expectations.ExpectColumnValuesToNotBeNull(column=\"${e.column}\"))\n")
+                    sb.append("suite.add_expectation(gx.expectations.ExpectColumnValuesToNotBeNull(column=\"$safeCol\"))\n")
                 }
                 ExpectationType.VALUE_RANGE -> {
-                    sb.append("suite.add_expectation(gx.expectations.ExpectColumnValuesToBeBetween(column=\"${e.column}\", min_value=${e.minVal}, max_value=${e.maxVal}))\n")
+                    sb.append("suite.add_expectation(gx.expectations.ExpectColumnValuesToBeBetween(column=\"$safeCol\", min_value=${e.minVal}, max_value=${e.maxVal}))\n")
                 }
                 ExpectationType.REGEX_MATCH -> {
-                    sb.append("suite.add_expectation(gx.expectations.ExpectColumnValuesToMatchRegex(column=\"${e.column}\", regex=r\"${e.regexPattern}\"))\n")
+                    sb.append("suite.add_expectation(gx.expectations.ExpectColumnValuesToMatchRegex(column=\"$safeCol\", regex=\"${escPy(e.regexPattern ?: ".*")}\"))\n")
                 }
                 ExpectationType.ALLOWED_SET -> {
-                    val allowedList = e.allowedValues?.joinToString(", ") { "\"$it\"" } ?: ""
-                    sb.append("suite.add_expectation(gx.expectations.ExpectColumnValuesToBeInSet(column=\"${e.column}\", value_set=[$allowedList]))\n")
+                    val allowedList = e.allowedValues?.joinToString(", ") { "\"${escPy(it)}\"" } ?: ""
+                    sb.append("suite.add_expectation(gx.expectations.ExpectColumnValuesToBeInSet(column=\"$safeCol\", value_set=[$allowedList]))\n")
                 }
                 ExpectationType.UNIQUE_RATIO -> {
-                    sb.append("suite.add_expectation(gx.expectations.ExpectColumnUniqueValueRatioToBeBetween(column=\"${e.column}\", min_value=${e.minUniqueRatio}))\n")
+                    sb.append("suite.add_expectation(gx.expectations.ExpectColumnUniqueValueRatioToBeBetween(column=\"$safeCol\", min_value=${e.minUniqueRatio}))\n")
                 }
                 ExpectationType.DATA_TYPE -> {
-                    sb.append("suite.add_expectation(gx.expectations.ExpectColumnValuesToBeOfType(column=\"${e.column}\", type_=\"${e.expectedType}\"))\n")
+                    sb.append("suite.add_expectation(gx.expectations.ExpectColumnValuesToBeOfType(column=\"$safeCol\", type_=\"${escPy(e.expectedType ?: "STRING")}\"))\n")
                 }
             }
         }

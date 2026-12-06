@@ -1,7 +1,7 @@
 <idea-plugin>
     <id>org.jormungandr.ide</id>
     <name>Jörmungandr</name>
-    <vendor email="abmitra1999@gmail.com" url="https://github.com/indoctrinatedrecluse/J-rmungandr">indoctrinatedrecluse</vendor>
+    <vendor email="abmitra1999@gmail.com" url="https://github.com/indoctrinatedrecluse/Jormungandr">indoctrinatedrecluse</vendor>
 
     <description><![CDATA[
         <h1>🐍 Jörmungandr 🌊</h1>
@@ -111,8 +111,10 @@
         <applicationInitializedListener implementation="org.jormungandr.shell.splash.JormungandrAppInitializer"/>
         <postStartupActivity implementation="org.jormungandr.shell.splash.JormungandrStartupActivity"/>
 
-        <!-- Passive Auto-Update Notification Channel -->
+        <!-- Passive Auto-Update Service & Notification Channels -->
+        <applicationService serviceImplementation="org.jormungandr.shell.update.UpdateCheckService"/>
         <notificationGroup id="Jormungandr.Updates" displayType="BALLOON" isLogByDefault="true"/>
+        <notificationGroup id="Jormungandr.Notifications" displayType="BALLOON" isLogByDefault="true"/>
     </extensions>
 
     <applicationListeners>

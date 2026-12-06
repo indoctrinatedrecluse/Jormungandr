@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Direct Native Launcher for Jörmungandr IDE (Windows PowerShell).
 
@@ -48,7 +48,8 @@ Write-Host "[OK]   Found Jörmungandr sandbox: $($sandboxDir.FullName)" -Foregro
 Write-Host "[OK]   Found target plugin: $($pluginJar.Name)" -ForegroundColor Green
 
 # 2. Locate Platform Home & JBR
-$ideaHome = Get-ChildItem -Path "$env:USERPROFILE\.gradle\caches\8.11.1\transforms\*\transformed\ideaIC-*-win" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+$ideaHome = Get-ChildItem -Path "$env:USERPROFILE\.gradle\caches\*\transforms\*\transformed\ideaIC-*-win" -Directory -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if (-not $ideaHome) {
     Write-Host "[FAIL] Transformed IntelliJ Platform home not found in Gradle cache." -ForegroundColor Red
     exit 1
@@ -72,6 +73,9 @@ $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
 $acceptedStr = "rsch.send.usage.stat:1.1:0:$nowMs;eap:2021.2:0:$nowMs;`n"
 $cachedJson = '[{"consentId":"rsch.send.usage.stat","version":"1.1","text":"Help improve Jörmungandr.","printableName":"Send Usage Statistics","accepted":"false"},{"consentId":"eap","version":"2021.2","text":"Surveys","printableName":"Feedback","accepted":"false"}]'
 
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+function Write-Utf8NoBom { param([string]$Path, [string]$Content) [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom) }
+
 # Pre-populate in sandbox config paths
 @(
     (Join-Path $configDir "consentOptions"),
@@ -79,8 +83,8 @@ $cachedJson = '[{"consentId":"rsch.send.usage.stat","version":"1.1","text":"Help
     (Join-Path $configDir "idea\consentOptions")
 ) | ForEach-Object {
     if (-not (Test-Path $_)) { New-Item -ItemType Directory -Path $_ -Force | Out-Null }
-    Set-Content -Path (Join-Path $_ "accepted") -Value $acceptedStr -Encoding UTF8
-    Set-Content -Path (Join-Path $_ "cached") -Value $cachedJson -Encoding UTF8
+    Write-Utf8NoBom -Path (Join-Path $_ "accepted") -Content $acceptedStr
+    Write-Utf8NoBom -Path (Join-Path $_ "cached") -Content $cachedJson
 }
 
 # Pre-populate in User AppData paths for both custom vendor and JetBrains fallback
@@ -95,8 +99,8 @@ if ($env:APPDATA) {
     ) | ForEach-Object {
         try {
             if (-not (Test-Path $_)) { New-Item -ItemType Directory -Path $_ -Force | Out-Null }
-            Set-Content -Path (Join-Path $_ "accepted") -Value $acceptedStr -Encoding UTF8
-            Set-Content -Path (Join-Path $_ "cached") -Value $cachedJson -Encoding UTF8
+            Write-Utf8NoBom -Path (Join-Path $_ "accepted") -Content $acceptedStr
+            Write-Utf8NoBom -Path (Join-Path $_ "cached") -Content $cachedJson
         } catch {}
     }
 }
@@ -119,7 +123,7 @@ if (-not (Test-Path $otherXml)) {
 }]]></component>
 </application>
 "@
-    Set-Content -Path $otherXml -Value $otherContent -Encoding UTF8
+    Write-Utf8NoBom -Path $otherXml -Content $otherContent
 }
 
 $generalLocalXml = Join-Path $optionsDir "ide.general.local.xml"
@@ -131,7 +135,7 @@ if (-not (Test-Path $generalLocalXml)) {
   </component>
 </application>
 "@
-    Set-Content -Path $generalLocalXml -Value $genContent -Encoding UTF8
+    Write-Utf8NoBom -Path $generalLocalXml -Content $genContent
 }
 
 $lafXml = Join-Path $optionsDir "laf.xml"
@@ -145,7 +149,7 @@ if (-not (Test-Path $lafXml) -or (-not (Get-Content $lafXml -Raw).Contains("org.
   </component>
 </application>
 "@
-    Set-Content -Path $lafXml -Value $lafContent -Encoding UTF8
+    Write-Utf8NoBom -Path $lafXml -Content $lafContent
 }
 
 $colorsSchemeXml = Join-Path $optionsDir "colors.scheme.xml"
@@ -157,7 +161,7 @@ if (-not (Test-Path $colorsSchemeXml) -or (Get-Content $colorsSchemeXml -Raw).Co
   </component>
 </application>
 "@
-    Set-Content -Path $colorsSchemeXml -Value $colorsContent -Encoding UTF8
+    Write-Utf8NoBom -Path $colorsSchemeXml -Content $colorsContent
 }
 
 # 4. Build Complete Classpath and VM Arguments

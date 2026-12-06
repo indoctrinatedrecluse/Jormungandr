@@ -1,5 +1,6 @@
 package org.jormungandr.database.ui
 
+import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextField
@@ -25,13 +26,13 @@ class SchemaDiagramPanel(
     private val summaryLabel = JBLabel("No catalog loaded")
 
     init {
-        background = Color(241, 245, 249)
+        background = JBColor(Color(241, 245, 249), Color(30, 31, 34))
 
         // Top Toolbar
         val topToolbar = JPanel(BorderLayout()).apply {
-            background = Color(248, 250, 252)
+            background = JBColor(Color(248, 250, 252), Color(43, 45, 48))
             border = CompoundBorder(
-                LineBorder(Color(226, 232, 240), 1),
+                LineBorder(JBColor(Color(226, 232, 240), Color(65, 68, 75)), 1),
                 EmptyBorder(6, 12, 6, 12)
             )
         }
@@ -112,25 +113,29 @@ class SchemaDiagramPanel(
     private fun createTableCard(table: TableMetadata): JPanel {
         val card = JPanel(BorderLayout()).apply {
             preferredSize = Dimension(280, 240)
-            background = Color(255, 255, 255)
+            background = JBColor(Color(255, 255, 255), Color(43, 45, 48))
             border = CompoundBorder(
-                LineBorder(Color(203, 213, 225), 1, true),
+                LineBorder(JBColor(Color(203, 213, 225), Color(69, 73, 82)), 1, true),
                 EmptyBorder(0, 0, 4, 0)
             )
         }
 
         // Header
         val header = JPanel(BorderLayout()).apply {
-            background = if (table.type == "VIEW") Color(241, 245, 249) else Color(238, 242, 255)
+            background = if (table.type == "VIEW") {
+                JBColor(Color(241, 245, 249), Color(52, 56, 63))
+            } else {
+                JBColor(Color(238, 242, 255), Color(47, 56, 74))
+            }
             border = EmptyBorder(6, 10, 6, 10)
         }
         val nameLabel = JLabel("${if (table.type == "VIEW") "👁️" else "📦"} ${table.name}").apply {
             font = font.deriveFont(Font.BOLD, 12f)
-            foreground = Color(30, 41, 59)
+            foreground = JBColor(Color(30, 41, 59), Color(226, 232, 240))
         }
         val typeBadge = JLabel(table.type).apply {
             font = font.deriveFont(Font.PLAIN, 10f)
-            foreground = Color(100, 116, 139)
+            foreground = JBColor(Color(100, 116, 139), Color(148, 163, 184))
         }
         header.add(nameLabel, BorderLayout.WEST)
         header.add(typeBadge, BorderLayout.EAST)
@@ -139,7 +144,7 @@ class SchemaDiagramPanel(
         // Columns List
         val colsBox = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
-            background = Color(255, 255, 255)
+            background = JBColor(Color(255, 255, 255), Color(43, 45, 48))
             border = EmptyBorder(4, 8, 4, 8)
         }
 
@@ -157,11 +162,15 @@ class SchemaDiagramPanel(
 
             val colName = JLabel("$prefix${col.name}").apply {
                 font = font.deriveFont(if (col.isPrimaryKey) Font.BOLD else Font.PLAIN, 11f)
-                foreground = if (col.isPrimaryKey) Color(180, 83, 9) else Color(51, 65, 85)
+                foreground = if (col.isPrimaryKey) {
+                    JBColor(Color(180, 83, 9), Color(251, 191, 36))
+                } else {
+                    JBColor(Color(51, 65, 85), Color(214, 222, 235))
+                }
             }
             val colType = JLabel(col.typeName).apply {
                 font = font.deriveFont(Font.PLAIN, 10f)
-                foreground = Color(148, 163, 184)
+                foreground = JBColor(Color(148, 163, 184), Color(130, 145, 166))
             }
             colRow.add(colName, BorderLayout.WEST)
             colRow.add(colType, BorderLayout.EAST)
@@ -173,13 +182,13 @@ class SchemaDiagramPanel(
             colsBox.add(Box.createVerticalStrut(4))
             val relHeader = JLabel("Relationships:").apply {
                 font = font.deriveFont(Font.BOLD, 10f)
-                foreground = Color(99, 102, 241)
+                foreground = JBColor(Color(99, 102, 241), Color(129, 140, 248))
             }
             colsBox.add(relHeader)
             for (fk in table.foreignKeys) {
                 val relLabel = JLabel(" ↳ ${fk.fromColumn} → ${fk.toTable}.${fk.toColumn}").apply {
                     font = font.deriveFont(Font.PLAIN, 10f)
-                    foreground = Color(79, 70, 229)
+                    foreground = JBColor(Color(79, 70, 229), Color(165, 180, 252))
                 }
                 colsBox.add(relLabel)
             }
@@ -187,7 +196,7 @@ class SchemaDiagramPanel(
 
         val scroll = JBScrollPane(colsBox).apply {
             border = null
-            viewport.background = Color(255, 255, 255)
+            viewport.background = JBColor(Color(255, 255, 255), Color(43, 45, 48))
         }
         card.add(scroll, BorderLayout.CENTER)
 

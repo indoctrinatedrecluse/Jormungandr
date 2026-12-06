@@ -93,7 +93,7 @@ object DdlGenerator {
             DatabaseDialect.KAFKA -> "CONSUME ${table.name} LIMIT $limit"
             DatabaseDialect.S3_DATA_LAKE,
             DatabaseDialect.GCS_DATA_LAKE,
-            DatabaseDialect.HTTP_DATA_LAKE -> "SELECT $colList FROM read_parquet('$qualifiedName') LIMIT $limit;"
+            DatabaseDialect.HTTP_DATA_LAKE -> "SELECT $colList FROM read_parquet('${org.jormungandr.core.util.SecurityEscaper.escapeSqlStringLiteral(table.name)}') LIMIT $limit;"
         }
     }
 
@@ -124,12 +124,14 @@ object DdlGenerator {
 
     private fun quoteIdentifier(name: String, dialect: DatabaseDialect): String {
         return when (dialect) {
-            DatabaseDialect.MYSQL -> "`$name`"
+            DatabaseDialect.MYSQL -> org.jormungandr.core.util.SecurityEscaper.quoteSqlIdentifier(name, '`', alwaysQuote = true)
             DatabaseDialect.POSTGRESQL,
             DatabaseDialect.DUCKDB,
-            DatabaseDialect.SNOWFLAKE -> "\"$name\""
-            DatabaseDialect.SQLITE -> "\"$name\""
-            else -> name
+            DatabaseDialect.SNOWFLAKE,
+            DatabaseDialect.SQLITE,
+            DatabaseDialect.ORACLE_PLSQL,
+            DatabaseDialect.CASSANDRA -> org.jormungandr.core.util.SecurityEscaper.quoteSqlIdentifier(name, '"', alwaysQuote = true)
+            else -> org.jormungandr.core.util.SecurityEscaper.quoteSqlIdentifier(name, '"', alwaysQuote = false)
         }
     }
 

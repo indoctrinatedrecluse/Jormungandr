@@ -277,7 +277,7 @@ class NewDataScienceProjectDialog(
 
         titleLabel.text = "${template.iconEmoji} ${template.displayName}"
         categoryLabel.text = template.category.uppercase()
-        descLabel.text = "<html>${template.description}</html>"
+        descLabel.text = "<html>${org.jormungandr.core.util.SecurityEscaper.escapeHtml(template.description)}</html>"
 
         librariesPanel.removeAll()
         for (lib in template.coreLibraries) {

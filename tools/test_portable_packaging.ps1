@@ -1,8 +1,16 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 $ProjectRoot = (Resolve-Path "$PSScriptRoot\..").Path
 $staging = Join-Path $ProjectRoot "build\test-portable"
-$ideaHome = "C:\Users\RECLUSE\.gradle\caches\8.11.1\transforms\4674ac0b0e96ecef9b50b9a631945e04\transformed\ideaIC-2024.3.2-win"
+$ideaHome = $env:IDEA_HOME
+if (-not $ideaHome) {
+    $gradleCaches = Join-Path $env:USERPROFILE ".gradle\caches"
+    $ideaHome = Get-ChildItem -Path $gradleCaches -Directory -Filter "ideaIC-*" -Recurse -ErrorAction SilentlyContinue |
+        Select-Object -First 1 -ExpandProperty FullName
+}
+if (-not $ideaHome -or -not (Test-Path $ideaHome)) {
+    throw "Could not locate ideaIC-* in $env:USERPROFILE\.gradle\caches. Set `$env:IDEA_HOME."
+}
 $sandboxPlugins = Join-Path $ProjectRoot "modules\platform-shell\build\idea-sandbox\IC-2024.3.2\plugins"
 $resourcesDir = Join-Path $ProjectRoot "modules\platform-shell\src\main\resources"
 

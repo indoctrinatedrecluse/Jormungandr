@@ -149,7 +149,38 @@ class HardwareTelemetryService : Disposable {
             return nvidiaSnapshot
         }
 
-        // 2. Try AMD ROCm or Apple Silicon or CPU Fallback
+        // 2. Try AMD ROCm or Apple Metal GPUs via unified accelerator probe before CPU fallback
+        val unified = org.jormungandr.shell.hardware.HardwareTelemetryService.fetchTelemetry()
+        val discreteGpu = unified.devices.firstOrNull {
+            it.type != org.jormungandr.shell.hardware.AcceleratorType.HOST_COMPUTE
+        }
+        if (discreteGpu != null) {
+            val (ramUsed, ramTotal, ramPercent) = getHostMemoryMetrics()
+            val cpuUtil = getCpuLoadPercent()
+            val vramPct = discreteGpu.memoryUsagePercent.toDouble()
+            val oomRisk = when {
+                vramPct >= 90.0 || ramPercent >= 92.0 -> HardwareTelemetrySnapshot.OomRiskState.CRITICAL_OOM_RISK
+                vramPct >= 75.0 || ramPercent >= 80.0 -> HardwareTelemetrySnapshot.OomRiskState.ELEVATED
+                else -> HardwareTelemetrySnapshot.OomRiskState.STABLE
+            }
+            return HardwareTelemetrySnapshot(
+                hasDedicatedGpu = true,
+                gpuName = discreteGpu.name,
+                driverVersion = discreteGpu.driverVersion ?: discreteGpu.type.displayName,
+                vramUsedMb = discreteGpu.usedMemoryMb,
+                vramTotalMb = discreteGpu.totalMemoryMb,
+                vramUsagePercent = vramPct,
+                gpuComputePercent = discreteGpu.utilizationPercent,
+                gpuTemperatureCelsius = discreteGpu.temperatureCelsius ?: 0,
+                systemRamUsedMb = ramUsed,
+                systemRamTotalMb = ramTotal,
+                systemRamUsagePercent = ramPercent,
+                cpuUsagePercent = cpuUtil,
+                oomRiskState = oomRisk
+            )
+        }
+
+        // 3. CPU + Host RAM fallback
         return pollHostSystemFallback()
     }
 
@@ -166,13 +197,20 @@ class HardwareTelemetryService : Disposable {
                 .redirectErrorStream(true)
                 .start()
 
+            val lines = mutableListOf<String>()
+            val readerThread = Thread {
+                runCatching {
+                    BufferedReader(InputStreamReader(process.inputStream)).use { r ->
+                        lines.addAll(r.readLines())
+                    }
+                }
+            }.apply { isDaemon = true; start() }
             val exited = process.waitFor(1200, TimeUnit.MILLISECONDS)
             if (!exited || process.exitValue() != 0) {
                 if (!exited) process.destroyForcibly()
                 return null
             }
-
-            val lines = BufferedReader(InputStreamReader(process.inputStream)).readLines()
+            readerThread.join(500)
             if (lines.isEmpty()) return null
 
             // CSV format: Name, Driver, Total, Used, Free, Util, Temp

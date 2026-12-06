@@ -61,10 +61,14 @@ class StreamingDataEngine(
 ) {
 
     private val eventSequence = AtomicLong(1L)
+    private val kafkaCursor = AtomicLong(0L)
     private val buffer = ConcurrentLinkedDeque<StreamEvent>()
     private val listeners = CopyOnWriteArrayList<(StreamEvent) -> Unit>()
     private val isRunning = AtomicBoolean(false)
     private val random = Random(42L)
+
+    var kafkaConnectionConfig: org.jormungandr.database.model.ConnectionConfig? = null
+    var kafkaTopicName: String = "user-events"
 
     private var activeSource = StreamSourceType.IOT_TELEMETRY
     private var streamTimer: Timer? = null
@@ -155,13 +159,25 @@ class StreamingDataEngine(
                 ingestEvent(StreamEvent(id, now, "payment-stream", json, metrics))
             }
             StreamSourceType.KAFKA_BROKER -> {
-                val kafkaRecords = KafkaEngine.consume("user-events", maxRecords = 1)
-                val rec = kafkaRecords.firstOrNull()
-                val latency = 8.0 + random.nextDouble() * 10.0
-                val cartVal = 100.0 + random.nextDouble() * 200.0
-                val json = rec?.value ?: """{"event":"click","user_id":1001,"cart_val":${String.format("%.2f", cartVal)}}"""
-                val metrics = mapOf("latency_ms" to latency, "cart_val" to cartVal)
-                ingestEvent(StreamEvent(id, now, "kafka://user-events", json, metrics))
+                val allRecords = KafkaEngine.consume(kafkaTopicName, maxRecords = 500, fromBeginning = true, config = kafkaConnectionConfig)
+                val targetOffset = kafkaCursor.get()
+                val rec = allRecords.firstOrNull { it.offset >= targetOffset } ?: allRecords.lastOrNull()
+                if (rec != null) {
+                    kafkaCursor.set(rec.offset + 1L)
+                    val parsedMetrics = mutableMapOf<String, Double>("partition" to rec.partition.toDouble(), "offset" to rec.offset.toDouble())
+                    runCatching {
+                        val obj = JsonParser.parseString(rec.value).asJsonObject
+                        obj.entrySet().forEach { (k, v) ->
+                            if (v.isJsonPrimitive && v.asJsonPrimitive.isNumber) {
+                                parsedMetrics[k] = v.asDouble
+                            }
+                        }
+                    }
+                    ingestEvent(StreamEvent(id, rec.timestamp, "kafka://$kafkaTopicName", rec.value, parsedMetrics))
+                } else {
+                    val errJson = """{"status":"idle","topic":"$kafkaTopicName","message":"No new Kafka records available"}"""
+                    ingestEvent(StreamEvent(id, now, "kafka://$kafkaTopicName", errJson, mapOf("lag" to 0.0)))
+                }
             }
         }
     }

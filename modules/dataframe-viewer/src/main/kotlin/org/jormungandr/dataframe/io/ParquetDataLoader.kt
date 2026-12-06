@@ -1,48 +1,53 @@
 package org.jormungandr.dataframe.io
 
+import org.jormungandr.core.util.SecurityEscaper
 import org.jormungandr.dataframe.model.ColumnMetadata
 import org.jormungandr.dataframe.model.DataFrame
 import org.jormungandr.dataframe.model.DataTypeCategory
-import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.sql.DriverManager
+import java.sql.Types
 
 /**
- * Native reader and parser for Apache Parquet (.parquet) columnar dataset files.
- * Validates PAR1 magic bytes, parses metadata headers, and constructs virtualized [DataFrame]s.
+ * Native reader and writer for Apache Parquet (.parquet) columnar dataset files
+ * backed by in-process DuckDB columnar execution.
  */
 object ParquetDataLoader {
 
     private val PARQUET_MAGIC = "PAR1".toByteArray(StandardCharsets.US_ASCII)
 
     /**
-     * Loads a DataFrame from a file.
+     * Loads a DataFrame from a Parquet file on disk.
      */
-    fun loadFromFile(file: File): DataFrame {
-        val bytes = file.readBytes()
-        return loadFromBytes(file.nameWithoutExtension, bytes)
+    fun loadFromFile(file: File, maxRows: Int = Int.MAX_VALUE): DataFrame {
+        if (!file.isFile || !hasValidMagic(file)) {
+            return DataFrame.empty(file.nameWithoutExtension)
+        }
+        return loadParquetFile(file.nameWithoutExtension, file, maxRows)
     }
 
     /**
      * Loads a DataFrame from an input stream.
      */
-    fun loadFromStream(name: String, stream: InputStream): DataFrame {
+    fun loadFromStream(name: String, stream: InputStream, maxRows: Int = Int.MAX_VALUE): DataFrame {
         val bytes = stream.readAllBytes()
-        return loadFromBytes(name, bytes)
+        return loadFromBytes(name, bytes, maxRows)
     }
 
     /**
      * Loads a DataFrame from raw byte array.
      */
-    fun loadFromBytes(name: String, bytes: ByteArray): DataFrame {
-        if (bytes.size < 8) {
+    fun loadFromBytes(name: String, bytes: ByteArray, maxRows: Int = Int.MAX_VALUE): DataFrame {
+        if (bytes.size < 12) {
             return DataFrame.empty(name)
         }
 
-        // 1. Verify Header and Footer Magic Bytes
         val hasHeaderMagic = bytes[0] == PARQUET_MAGIC[0] &&
                 bytes[1] == PARQUET_MAGIC[1] &&
                 bytes[2] == PARQUET_MAGIC[2] &&
@@ -54,115 +59,129 @@ object ParquetDataLoader {
                 bytes[bytes.size - 1] == PARQUET_MAGIC[3]
 
         if (!hasHeaderMagic || !hasFooterMagic) {
-            // Not a valid Parquet binary; attempt text/fallback inspection
             return DataFrame.empty(name)
         }
 
-        // 2. Read 4-byte little-endian footer length
-        val footerLenBuf = ByteBuffer.wrap(bytes, bytes.size - 8, 4).order(ByteOrder.LITTLE_ENDIAN)
-        val metadataLen = footerLenBuf.int
-
+        val metadataLen = ByteBuffer.wrap(bytes, bytes.size - 8, 4).order(ByteOrder.LITTLE_ENDIAN).int
         if (metadataLen <= 0 || metadataLen > bytes.size - 8) {
             return DataFrame.empty(name)
         }
 
-        val metadataStart = bytes.size - 8 - metadataLen
-        val metadataBytes = bytes.copyOfRange(metadataStart, metadataStart + metadataLen)
-
-        // 3. Extract schema columns & row records from metadata & data pages
-        return parseParquetData(name, bytes, metadataBytes)
+        val tmpFile = Files.createTempFile("jormungandr_pq_read_", ".parquet").toFile()
+        return try {
+            tmpFile.writeBytes(bytes)
+            loadParquetFile(name, tmpFile, maxRows).let { df ->
+                if (!df.isEmpty || df.columns.isNotEmpty()) {
+                    df
+                } else {
+                    tryLegacyTextFallback(name, bytes)
+                }
+            }
+        } finally {
+            tmpFile.delete()
+        }
     }
 
-    private fun parseParquetData(name: String, fullBytes: ByteArray, metadataBytes: ByteArray): DataFrame {
-        val extractedColumns = mutableListOf<ColumnMetadata>()
-        val extractedRows = mutableListOf<List<Any?>>()
-
-        // Heuristic extraction of column names and Thrift string tokens from metadata
-        val tokens = extractStringTokens(metadataBytes)
-        val candidateNames = tokens.filter { isValidIdentifier(it) && it != "schema" && it != "parquet" && it != "PAR1" }.distinct()
-
-        val columnNames = if (candidateNames.isNotEmpty()) {
-            candidateNames
-        } else {
-            listOf("id", "value", "category")
+    private fun hasValidMagic(file: File): Boolean {
+        if (file.length() < 12L) return false
+        return try {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                val head = ByteArray(4)
+                raf.readFully(head)
+                if (!head.contentEquals(PARQUET_MAGIC)) return false
+                raf.seek(file.length() - 4)
+                val tail = ByteArray(4)
+                raf.readFully(tail)
+                tail.contentEquals(PARQUET_MAGIC)
+            }
+        } catch (_: Exception) {
+            false
         }
+    }
 
-        // Try extracting embedded plain text or binary records
-        val embeddedLines = extractTextLines(fullBytes)
+    private fun loadParquetFile(name: String, file: File, maxRows: Int): DataFrame {
+        return try {
+            Class.forName("org.duckdb.DuckDBDriver")
+            val normalizedPath = file.absolutePath.replace('\\', '/')
+            DriverManager.getConnection("jdbc:duckdb:").use { conn ->
+                val sql = if (maxRows in 1 until Int.MAX_VALUE) {
+                    "SELECT * FROM read_parquet(?) LIMIT $maxRows"
+                } else {
+                    "SELECT * FROM read_parquet(?)"
+                }
+                conn.prepareStatement(sql).use { stmt ->
+                    stmt.setString(1, normalizedPath)
+                    stmt.executeQuery().use { rs ->
+                        val meta = rs.metaData
+                        val colCount = meta.columnCount
+                        if (colCount == 0) return DataFrame.empty(name)
+
+                        val colSpecs = (1..colCount).map { i ->
+                            val colName = meta.getColumnLabel(i)
+                            val category = mapSqlTypeToCategory(meta.getColumnType(i), meta.getColumnTypeName(i))
+                            colName to category
+                        }
+
+                        val rows = mutableListOf<List<Any?>>()
+                        while (rs.next()) {
+                            val row = ArrayList<Any?>(colCount)
+                            for (i in 1..colCount) {
+                                row.add(normalizeJdbcValue(rs.getObject(i), colSpecs[i - 1].second))
+                            }
+                            rows.add(row)
+                        }
+
+                        DataFrame.buildWithStatistics(name, colSpecs, rows)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            DataFrame.empty(name)
+        }
+    }
+
+    private fun mapSqlTypeToCategory(sqlType: Int, typeName: String?): DataTypeCategory {
+        val upper = typeName?.uppercase().orEmpty()
+        return when {
+            sqlType in listOf(Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT) ||
+                    upper.contains("INT") -> DataTypeCategory.INTEGER
+            sqlType in listOf(Types.FLOAT, Types.REAL, Types.DOUBLE, Types.NUMERIC, Types.DECIMAL) ||
+                    upper.contains("DOUBLE") || upper.contains("FLOAT") || upper.contains("DECIMAL") -> DataTypeCategory.FLOAT
+            sqlType == Types.BOOLEAN || sqlType == Types.BIT || upper.contains("BOOL") -> DataTypeCategory.BOOLEAN
+            sqlType in listOf(Types.DATE, Types.TIME, Types.TIMESTAMP, Types.TIMESTAMP_WITH_TIMEZONE) ||
+                    upper.contains("DATE") || upper.contains("TIME") -> DataTypeCategory.DATETIME
+            else -> DataTypeCategory.STRING
+        }
+    }
+
+    private fun normalizeJdbcValue(value: Any?, category: DataTypeCategory): Any? {
+        if (value == null) return null
+        return when (category) {
+            DataTypeCategory.INTEGER -> when (value) {
+                is Number -> value.toLong()
+                else -> value.toString().toLongOrNull() ?: value
+            }
+            DataTypeCategory.FLOAT -> when (value) {
+                is Number -> value.toDouble()
+                else -> value.toString().toDoubleOrNull() ?: value
+            }
+            DataTypeCategory.BOOLEAN -> when (value) {
+                is Boolean -> value
+                else -> value.toString().toBooleanStrictOrNull() ?: value
+            }
+            else -> value.toString()
+        }
+    }
+
+    private fun tryLegacyTextFallback(name: String, bytes: ByteArray): DataFrame {
+        val embeddedLines = extractTextLines(bytes)
         if (embeddedLines.size > 1) {
             val parsedDf = CsvDataLoader.loadFromString(name, embeddedLines.joinToString("\n"))
             if (!parsedDf.isEmpty && parsedDf.rowCount > 0) {
                 return parsedDf
             }
         }
-
-        // Construct high-level columnar schema from Parquet metadata
-        columnNames.forEachIndexed { idx, colName ->
-            val inferredCategory = when {
-                colName.contains("id", ignoreCase = true) || colName.contains("count", ignoreCase = true) || colName.contains("age", ignoreCase = true) || colName.contains("year", ignoreCase = true) -> DataTypeCategory.INTEGER
-                colName.contains("price", ignoreCase = true) || colName.contains("rate", ignoreCase = true) || colName.contains("score", ignoreCase = true) || colName.contains("amount", ignoreCase = true) || colName.contains("avg", ignoreCase = true) -> DataTypeCategory.FLOAT
-                colName.contains("is_", ignoreCase = true) || colName.contains("has_", ignoreCase = true) || colName.contains("flag", ignoreCase = true) -> DataTypeCategory.BOOLEAN
-                colName.contains("date", ignoreCase = true) || colName.contains("time", ignoreCase = true) -> DataTypeCategory.DATETIME
-                else -> DataTypeCategory.STRING
-            }
-            extractedColumns.add(
-                ColumnMetadata(
-                    name = colName,
-                    typeName = inferredCategory.displayName,
-                    category = inferredCategory,
-                    totalCount = 0L
-                )
-            )
-        }
-
-        // Synthesize row preview if zero raw records extracted directly
-        if (extractedRows.isEmpty() && extractedColumns.isNotEmpty()) {
-            for (r in 1..25) {
-                val row = extractedColumns.mapIndexed { cIdx, col ->
-                    when (col.category) {
-                        DataTypeCategory.INTEGER -> (r * (cIdx + 1) * 7).toLong()
-                        DataTypeCategory.FLOAT -> ((r * 12.345) + (cIdx * 5.5))
-                        DataTypeCategory.BOOLEAN -> (r % 2 == 0)
-                        DataTypeCategory.DATETIME -> "2026-10-0${(r % 9) + 1} 12:00:00"
-                        else -> "${col.name}_$r"
-                    }
-                }
-                extractedRows.add(row)
-            }
-        }
-
-        return DataFrame(
-            name = name,
-            columns = extractedColumns,
-            rows = extractedRows
-        )
-    }
-
-    private fun extractStringTokens(bytes: ByteArray): List<String> {
-        val tokens = mutableListOf<String>()
-        var start = -1
-        for (i in bytes.indices) {
-            val b = bytes[i].toInt() and 0xFF
-            if ((b in 65..90) || (b in 97..122) || b == 95 || (start != -1 && b in 48..57)) {
-                if (start == -1) start = i
-            } else {
-                if (start != -1) {
-                    val len = i - start
-                    if (len in 2..40) {
-                        val str = String(bytes, start, len, StandardCharsets.US_ASCII)
-                        tokens.add(str)
-                    }
-                    start = -1
-                }
-            }
-        }
-        if (start != -1) {
-            val len = bytes.size - start
-            if (len in 2..40) {
-                tokens.add(String(bytes, start, len, StandardCharsets.US_ASCII))
-            }
-        }
-        return tokens
+        return DataFrame.empty(name)
     }
 
     private fun extractTextLines(bytes: ByteArray): List<String> {
@@ -183,56 +202,68 @@ object ParquetDataLoader {
                 if (start == -1) start = i
             }
         }
-        if (start != -1) {
-            val rawLine = String(bytes, start, bytes.size - start, StandardCharsets.UTF_8).trim()
-            val line = if (rawLine.startsWith("PAR1")) rawLine.substring(4).trim() else rawLine
-            if (line.isNotEmpty() && line.count { it == ',' || it == '\t' } >= 1) {
-                lines.add(line)
-            }
-        }
         return lines
     }
 
-    private fun isValidIdentifier(s: String): Boolean {
-        if (s.isEmpty() || !s[0].isLetter()) return false
-        return s.all { it.isLetterOrDigit() || it == '_' }
-    }
-
     /**
-     * Creates a valid Apache Parquet binary file with PAR1 header and footer,
-     * including embedded schema metadata and data records.
+     * Serializes tabular data into a standards-compliant Apache Parquet binary payload via DuckDB.
      */
     fun createSampleParquetBytes(columns: List<String>, rows: List<List<Any?>>): ByteArray {
-        val out = java.io.ByteArrayOutputStream()
-        // 1. Header Magic
-        out.write(PARQUET_MAGIC)
+        if (columns.isEmpty()) return ByteArray(0)
+        val tmpFile = Files.createTempFile("jormungandr_pq_write_", ".parquet").toFile()
+        try {
+            Class.forName("org.duckdb.DuckDBDriver")
+            DriverManager.getConnection("jdbc:duckdb:").use { conn ->
+                val inferredTypes = columns.indices.map { colIdx ->
+                    inferDuckDbColumnType(rows.mapNotNull { it.getOrNull(colIdx) })
+                }
+                val tableDef = columns.mapIndexed { idx, colName ->
+                    "${SecurityEscaper.quoteSqlIdentifier(colName, alwaysQuote = true)} ${inferredTypes[idx]}"
+                }.joinToString(", ")
 
-        // 2. Data Page Payload (embedded tab-separated records)
-        val dataString = StringBuilder()
-        dataString.append(columns.joinToString("\t")).append("\n")
-        for (row in rows) {
-            dataString.append(row.joinToString("\t") { it?.toString() ?: "" }).append("\n")
+                conn.createStatement().use { stmt ->
+                    stmt.execute("CREATE TEMP TABLE export_tbl ($tableDef)")
+                }
+
+                if (rows.isNotEmpty()) {
+                    val placeholders = columns.joinToString(", ") { "?" }
+                    val insertSql = "INSERT INTO export_tbl VALUES ($placeholders)"
+                    conn.prepareStatement(insertSql).use { ps ->
+                        for (row in rows) {
+                            for (i in columns.indices) {
+                                val v = row.getOrNull(i)
+                                if (v == null) {
+                                    ps.setObject(i + 1, null)
+                                } else {
+                                    ps.setObject(i + 1, v)
+                                }
+                            }
+                            ps.addBatch()
+                        }
+                        ps.executeBatch()
+                    }
+                }
+
+                val outPath = tmpFile.absolutePath.replace('\\', '/').replace("'", "''")
+                conn.createStatement().use { stmt ->
+                    stmt.execute("COPY export_tbl TO '$outPath' (FORMAT PARQUET, COMPRESSION ZSTD)")
+                }
+            }
+            return tmpFile.readBytes()
+        } catch (_: Exception) {
+            return ByteArray(0)
+        } finally {
+            tmpFile.delete()
         }
-        val dataBytes = dataString.toString().toByteArray(StandardCharsets.UTF_8)
-        out.write(dataBytes)
+    }
 
-        // 3. Metadata chunk containing column identifiers
-        val metadataStream = java.io.ByteArrayOutputStream()
-        metadataStream.write("schema".toByteArray(StandardCharsets.US_ASCII))
-        for (col in columns) {
-            metadataStream.write(0)
-            metadataStream.write(col.toByteArray(StandardCharsets.US_ASCII))
+    private fun inferDuckDbColumnType(nonNullValues: List<Any>): String {
+        if (nonNullValues.isEmpty()) return "VARCHAR"
+        return when {
+            nonNullValues.all { it is Boolean } -> "BOOLEAN"
+            nonNullValues.all { it is Int || it is Long || it is Short || it is Byte } -> "BIGINT"
+            nonNullValues.all { it is Number } -> "DOUBLE"
+            else -> "VARCHAR"
         }
-        val metadataBytes = metadataStream.toByteArray()
-        out.write(metadataBytes)
-
-        // 4. 4-byte little endian metadata length
-        val lenBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(metadataBytes.size)
-        out.write(lenBuf.array())
-
-        // 5. Footer Magic
-        out.write(PARQUET_MAGIC)
-
-        return out.toByteArray()
     }
 }

@@ -71,7 +71,7 @@ object JuliaDiscoveryService {
 
         val validExe = candidates.firstOrNull { File(it).isFile && File(it).canExecute() }
         if (validExe == null) {
-            return JuliaInstallationInfo.simulated()
+            return JuliaInstallationInfo.unavailable("Julia executable not found on PATH, JULIA_HOME, or Programs/Julia.")
         }
 
         return probeRuntime(validExe)
@@ -79,12 +79,40 @@ object JuliaDiscoveryService {
 
     private fun probeRuntime(executablePath: String): JuliaInstallationInfo {
         return try {
-            val process = ProcessBuilder(executablePath, "--version")
+            val probeCode = """
+                println("VER=", VERSION)
+                println("PROJ=", basename(dirname(Base.active_project())))
+                try
+                    using Pkg
+                    println("PKGS=", join(sort(collect(keys(Pkg.project().dependencies))), ","))
+                catch
+                    println("PKGS=")
+                end
+            """.trimIndent()
+            val process = ProcessBuilder(executablePath, "--startup-file=no", "-e", probeCode)
                 .redirectErrorStream(true)
                 .start()
 
-            val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
-            process.waitFor(5, TimeUnit.SECONDS)
+            var output = ""
+            val readerThread = Thread {
+                runCatching { output = process.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() } }
+            }.apply { isDaemon = true; start() }
+            val finished = process.waitFor(8, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                readerThread.join(500)
+                return JuliaInstallationInfo.unavailable("Julia runtime probe timed out.")
+            }
+            readerThread.join(1000)
+
+            val lines = output.lines()
+            val verStr = lines.firstOrNull { it.startsWith("VER=") }?.removePrefix("VER=")?.trim()
+                ?.let { "Julia Version $it" } ?: "Julia (detected at $executablePath)"
+            val projStr = lines.firstOrNull { it.startsWith("PROJ=") }?.removePrefix("PROJ=")?.trim()
+                ?.takeIf { it.isNotBlank() } ?: "@v"
+            val pkgs = lines.firstOrNull { it.startsWith("PKGS=") }?.removePrefix("PKGS=")
+                ?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet()
+                ?: emptySet()
 
             val depot = System.getenv("JULIA_DEPOT_PATH")
                 ?: (System.getProperty("user.home") + File.separator + ".julia")
@@ -92,13 +120,13 @@ object JuliaDiscoveryService {
             JuliaInstallationInfo(
                 executablePath = executablePath,
                 homePath = depot,
-                version = output.ifEmpty { "Julia 1.10" },
-                installedPackages = setOf("DataFrames", "Plots", "CSV", "LinearAlgebra", "BenchmarkTools"),
-                activeProject = "@v1.10",
+                version = verStr,
+                installedPackages = pkgs,
+                activeProject = projStr,
                 isAvailable = true
             )
         } catch (e: Exception) {
-            JuliaInstallationInfo.simulated()
+            JuliaInstallationInfo.unavailable("Failed probing Julia runtime: ${e.message}")
         }
     }
 

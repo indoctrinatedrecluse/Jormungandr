@@ -34,9 +34,9 @@ import javax.swing.table.DefaultTableModel
  */
 class RemoteJupyterGatewayPanel(
     private val project: Project? = null
-) : JPanel(BorderLayout()) {
+) : JPanel(BorderLayout()), com.intellij.openapi.Disposable {
 
-    private val scope = CoroutineScope(Dispatchers.Main)
+    private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main + kotlinx.coroutines.SupervisorJob())
 
     private var activeConfig = RemoteGatewayConfig()
     private var client = RemoteJupyterGatewayClient(activeConfig)
@@ -46,6 +46,7 @@ class RemoteJupyterGatewayPanel(
 
     private val tableModel = DefaultTableModel(arrayOf("Kernel ID", "Spec Name", "State", "Connections", "Action"), 0)
     private val table = JBTable(tableModel)
+    private var kernelIds: List<String> = emptyList()
 
     init {
         buildUi()
@@ -73,10 +74,25 @@ class RemoteJupyterGatewayPanel(
             isFocusable = false
             addActionListener { spawnNewKernel() }
         }
+        val interruptBtn = JButton("⏹ Interrupt").apply {
+            isFocusable = false
+            addActionListener { actOnSelectedKernel("interrupt") }
+        }
+        val restartBtn = JButton("🔁 Restart").apply {
+            isFocusable = false
+            addActionListener { actOnSelectedKernel("restart") }
+        }
+        val shutdownBtn = JButton("🗑 Shutdown").apply {
+            isFocusable = false
+            addActionListener { actOnSelectedKernel("shutdown") }
+        }
 
         leftTools.add(configureBtn)
         leftTools.add(refreshBtn)
         leftTools.add(spawnBtn)
+        leftTools.add(interruptBtn)
+        leftTools.add(restartBtn)
+        leftTools.add(shutdownBtn)
 
         val rightTools = JPanel(FlowLayout(FlowLayout.RIGHT, 6, 0)).apply { isOpaque = false }
         rightTools.add(serverUrlLabel)
@@ -110,25 +126,60 @@ class RemoteJupyterGatewayPanel(
     private fun refreshRemoteKernels() {
         statusLabel.text = "Polling remote gateway ${activeConfig.baseUrl}..."
         scope.launch {
-            val kernels = client.listRunningKernels()
+            val result = client.listRunningKernelsResult()
             withContext(Dispatchers.Main) {
                 tableModel.setRowCount(0)
-                if (kernels.isEmpty()) {
-                    statusLabel.text = "Connected to ${activeConfig.baseUrl} | No running kernels."
-                } else {
-                    for (k in kernels) {
-                        tableModel.addRow(
-                            arrayOf<Any>(
-                                k.id.take(12),
-                                k.name,
-                                k.executionState,
-                                k.connections,
-                                "Active"
-                            )
-                        )
+                result.fold(
+                    onSuccess = { kernels ->
+                        kernelIds = kernels.map { it.id }
+                        if (kernels.isEmpty()) {
+                            statusLabel.text = "Connected to ${activeConfig.baseUrl} | No running kernels."
+                        } else {
+                            for (k in kernels) {
+                                tableModel.addRow(
+                                    arrayOf<Any>(
+                                        k.id.take(12),
+                                        k.name,
+                                        k.executionState,
+                                        k.connections,
+                                        "Ready (WS Channels)"
+                                    )
+                                )
+                            }
+                            statusLabel.text = "Connected: ${kernels.size} active remote kernel(s)."
+                        }
+                    },
+                    onFailure = { err ->
+                        kernelIds = emptyList()
+                        statusLabel.text = "Gateway unreachable: ${err.message ?: "Connection refused"}"
                     }
-                    statusLabel.text = "Connected: ${kernels.size} active remote kernel(s)."
+                )
+            }
+        }
+    }
+
+    private fun actOnSelectedKernel(action: String) {
+        val row = table.selectedRow
+        val kernelId = kernelIds.getOrNull(row)
+        if (kernelId == null) {
+            statusLabel.text = "Select a kernel row first."
+            return
+        }
+        statusLabel.text = "Sending $action to ${kernelId.take(8)}..."
+        scope.launch {
+            val ok = when (action) {
+                "interrupt" -> client.interruptKernel(kernelId)
+                "restart" -> client.restartKernel(kernelId)
+                "shutdown" -> client.deleteKernel(kernelId)
+                else -> false
+            }
+            withContext(Dispatchers.Main) {
+                statusLabel.text = if (ok) {
+                    "$action succeeded on ${kernelId.take(8)}"
+                } else {
+                    "$action failed on ${kernelId.take(8)}"
                 }
+                refreshRemoteKernels()
             }
         }
     }
@@ -149,5 +200,9 @@ class RemoteJupyterGatewayPanel(
                 )
             }
         }
+    }
+
+    override fun dispose() {
+        runCatching { scope.coroutineContext[kotlinx.coroutines.Job]?.cancel() }
     }
 }

@@ -22,7 +22,7 @@ class SchemaIntrospectorTest {
             dialect = DatabaseDialect.SQLITE,
             databaseName = ":memory:"
         )
-        val conn = DatabaseConnectionManager.connect(config)
+        val conn = checkNotNull(DatabaseConnectionManager.connect(config))
 
         conn.createStatement().use { st ->
             st.execute("CREATE TABLE products (sku TEXT PRIMARY KEY, name TEXT, cost REAL);")
@@ -49,7 +49,7 @@ class SchemaIntrospectorTest {
             dialect = DatabaseDialect.SQLITE,
             databaseName = ":memory:"
         )
-        val conn = DatabaseConnectionManager.connect(config)
+        val conn = checkNotNull(DatabaseConnectionManager.connect(config))
 
         conn.createStatement().use { st ->
             st.execute("CREATE TABLE authors (author_id INTEGER PRIMARY KEY, name TEXT);")

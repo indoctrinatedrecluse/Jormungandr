@@ -138,13 +138,19 @@ class RDiscoveryService {
                 .redirectErrorStream(false)
                 .start()
 
-            val stdout = process.inputStream.bufferedReader().readText().trim()
+            var stdout = ""
+            val outThread = Thread { runCatching { stdout = process.inputStream.bufferedReader().readText().trim() } }.apply { isDaemon = true; start() }
+            val errThread = Thread { runCatching { process.errorStream.readAllBytes() } }.apply { isDaemon = true; start() }
             val finished = process.waitFor(5, TimeUnit.SECONDS)
 
             if (!finished) {
                 process.destroyForcibly()
+                outThread.join(500)
+                errThread.join(500)
                 return RInstallationInfo.unavailable("R probe timed out.")
             }
+            outThread.join(1000)
+            errThread.join(1000)
 
             val parts = stdout.split(";;")
             val versionStr = parts.getOrNull(0)?.trim() ?: "R (detected at ${exe.path})"
@@ -164,14 +170,7 @@ class RDiscoveryService {
             )
         } catch (e: Exception) {
             LOG.warn("Failed to probe R executable at ${exe.path}", e)
-            return RInstallationInfo(
-                executablePath = exe.absolutePath,
-                homePath = exe.parentFile?.absolutePath ?: "",
-                version = "R (probe error: ${e.message})",
-                installedPackages = emptySet(),
-                isIRkernelAvailable = false,
-                isAvailable = true
-            )
+            return RInstallationInfo.unavailable("Failed probing R executable at ${exe.path}: ${e.message}")
         }
     }
 

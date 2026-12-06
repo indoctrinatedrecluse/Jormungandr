@@ -53,12 +53,18 @@ object PivotTableEngine {
             val rVal = row.getOrNull(rIdx)?.toString() ?: "None"
             val cVal = row.getOrNull(cIdx)?.toString() ?: "None"
             val rawNum = row.getOrNull(vIdx)
-            val num = rawNum?.toString()?.toDoubleOrNull() ?: if (config.aggregation == PivotAggType.COUNT) 1.0 else 0.0
+            val num: Double? = if (config.aggregation == PivotAggType.COUNT) {
+                if (rawNum != null) 1.0 else null
+            } else {
+                rawNum?.toString()?.toDoubleOrNull()
+            }
 
-            cellBuckets.getOrPut(Pair(rVal, cVal)) { mutableListOf() }.add(num)
-            rowBuckets.getOrPut(rVal) { mutableListOf() }.add(num)
-            colBuckets.getOrPut(cVal) { mutableListOf() }.add(num)
-            grandBucket.add(num)
+            if (num != null) {
+                cellBuckets.getOrPut(Pair(rVal, cVal)) { mutableListOf() }.add(num)
+                rowBuckets.getOrPut(rVal) { mutableListOf() }.add(num)
+                colBuckets.getOrPut(cVal) { mutableListOf() }.add(num)
+                grandBucket.add(num)
+            }
         }
 
         // Columns of the pivot DataFrame
@@ -113,7 +119,7 @@ object PivotTableEngine {
     }
 
     private fun computeAgg(values: List<Double>, agg: PivotAggType): Any? {
-        if (values.isEmpty()) return 0.0
+        if (values.isEmpty()) return if (agg == PivotAggType.COUNT) 0L else 0.0
 
         return when (agg) {
             PivotAggType.SUM -> Math.round(values.sum() * 100.0) / 100.0

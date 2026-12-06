@@ -59,19 +59,35 @@ class DatabaseSuiteExtension : JormungandrExtension {
         LOG.info("DatabaseSuiteExtension resumed.")
     }
 
+    fun trackConnection(id: String, config: ConnectionConfig) {
+        activeConnections[id] = config
+    }
+
     override suspend fun trimMemory(level: MemoryPressureLevel) {
         LOG.warn("DatabaseSuiteExtension trimming cached schema metadata and query buffers under $level pressure.")
         if (level == MemoryPressureLevel.CRITICAL) {
-            org.jormungandr.database.engine.DatabaseConnectionManager.closeAll()
-            activeConnections.clear()
+            if (activeConnections.isNotEmpty()) {
+                activeConnections.keys.toList().forEach { id ->
+                    org.jormungandr.database.engine.DatabaseConnectionManager.disconnect(id)
+                }
+                activeConnections.clear()
+            } else if (context?.project == null) {
+                org.jormungandr.database.engine.DatabaseConnectionManager.closeAll()
+            }
         }
     }
 
     override suspend fun deactivate() {
         _state = ExtensionState.DISPOSING
-        LOG.info("DatabaseSuiteExtension deactivating: closing all active database connections...")
-        org.jormungandr.database.engine.DatabaseConnectionManager.closeAll()
-        activeConnections.clear()
+        LOG.info("DatabaseSuiteExtension deactivating: closing project-scoped active database connections...")
+        if (activeConnections.isNotEmpty()) {
+            activeConnections.keys.toList().forEach { id ->
+                org.jormungandr.database.engine.DatabaseConnectionManager.disconnect(id)
+            }
+            activeConnections.clear()
+        } else if (context?.project == null) {
+            org.jormungandr.database.engine.DatabaseConnectionManager.closeAll()
+        }
         _state = ExtensionState.TERMINATED
     }
 

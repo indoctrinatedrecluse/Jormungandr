@@ -261,8 +261,12 @@ This substantially mitigates hallucination and enables dynamic knowledge updates
             val cardTop = JPanel(BorderLayout()).apply { isOpaque = false }
             val rankTitle = JBLabel("<b>#${res.rank} [${res.document.id}]</b>")
             
-            val scorePct = (res.score * 100.0).coerceIn(0.0, 100.0)
-            val scoreBadge = JBLabel(String.format("%.1f%% MATCH", scorePct)).apply {
+            val scoreText = when (currentCollection.metric) {
+                DistanceMetric.COSINE -> String.format(java.util.Locale.ROOT, "%.1f%% MATCH", (res.score * 100.0).coerceIn(0.0, 100.0))
+                DistanceMetric.EUCLIDEAN_L2 -> String.format(java.util.Locale.ROOT, "L2: %.3f", res.score)
+                DistanceMetric.DOT_PRODUCT -> String.format(java.util.Locale.ROOT, "DOT: %.2f", res.score)
+            }
+            val scoreBadge = JBLabel(scoreText).apply {
                 font = Font("Segoe UI", Font.BOLD, 10)
                 foreground = Color(133, 153, 0)
                 border = CompoundBorder(LineBorder(Color(133, 153, 0), 1), EmptyBorder(2, 6, 2, 6))
@@ -344,6 +348,8 @@ This substantially mitigates hallucination and enables dynamic knowledge updates
     }
 
     private fun exportPythonCode() {
+        val safeColl = org.jormungandr.core.util.SecurityEscaper.escapePythonString(currentCollection.name)
+        val safeQuery = org.jormungandr.core.util.SecurityEscaper.escapePythonString(queryField.text.trim())
         val code = """
 # ==============================================================================
 # Jörmungandr Vector DB & RAG Pipeline Integration (LanceDB + LangChain)
@@ -357,10 +363,10 @@ db = lancedb.connect("./data/lancedb_lakehouse")
 embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
 
 # 2. Open or create vector table
-table = db.open_table("${currentCollection.name}")
+table = db.open_table("$safeColl")
 
 # 3. Perform semantic similarity search
-query = "${queryField.text.trim()}"
+query = "$safeQuery"
 results = table.search(embeddings.embed_query(query)).limit(${topKSpinner.value}).to_pandas()
 
 print(f"Top matches for: {query}")

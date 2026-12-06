@@ -5,6 +5,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.jormungandr.jupyter.model.CellOutput
 import org.jormungandr.jupyter.model.JupyterKernelSpec
 import java.io.*
@@ -36,15 +38,25 @@ class SubprocessPythonSession(
     private var runnerTempFile: File? = null
 
     private val executionCounter = AtomicInteger(1)
-    private val sessionScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var sessionScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val lifecycleMutex = kotlinx.coroutines.sync.Mutex()
+    private val execMutex = kotlinx.coroutines.sync.Mutex()
 
     override suspend fun start(): Boolean = withContext(Dispatchers.IO) {
-        if (_status.value.isRunning && process?.isAlive == true) return@withContext true
-        _status.value = KernelStatus.STARTING
+        lifecycleMutex.withLock {
+            if (_status.value.isRunning && process?.isAlive == true) return@withContext true
+            if (!sessionScope.isActive) {
+                sessionScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+            }
+            _status.value = KernelStatus.STARTING
         try {
             val runnerScript = buildRunnerScript()
 
             val tempFile = File.createTempFile("jg_kernel_runner_", ".py")
+            tempFile.setReadable(false, false)
+            tempFile.setReadable(true, true)
+            tempFile.setWritable(false, false)
+            tempFile.setWritable(true, true)
             tempFile.deleteOnExit()
             tempFile.writeText(runnerScript, StandardCharsets.UTF_8)
             runnerTempFile = tempFile
@@ -87,17 +99,19 @@ class SubprocessPythonSession(
             LOG.error("Failed to start SubprocessPythonSession", e)
             false
         }
+        }
     }
 
     override suspend fun execute(code: String, onOutput: (CellOutput) -> Unit): ExecutionResult = withContext(Dispatchers.IO) {
-        if (process == null || process?.isAlive != true) {
-            val started = start()
-            if (!started) {
-                val err = CellOutput.ErrorOutput("KernelError", "Could not connect to Python runtime", emptyList())
-                onOutput(err)
-                return@withContext ExecutionResult(0, false, listOf(err))
+        execMutex.withLock {
+            if (process == null || process?.isAlive != true) {
+                val started = start()
+                if (!started) {
+                    val err = CellOutput.ErrorOutput("KernelError", "Could not connect to Python runtime", emptyList())
+                    onOutput(err)
+                    return@withContext ExecutionResult(0, false, listOf(err))
+                }
             }
-        }
 
         _status.value = KernelStatus.BUSY
         val currentCount = executionCounter.getAndIncrement()
@@ -219,6 +233,7 @@ class SubprocessPythonSession(
             onOutput(errOut)
             ExecutionResult(currentCount, false, outputs)
         }
+        }
     }
 
     override suspend fun interrupt() = withContext(Dispatchers.IO) {
@@ -235,8 +250,9 @@ class SubprocessPythonSession(
     }
 
     override suspend fun shutdown() = withContext(Dispatchers.IO) {
-        _status.value = KernelStatus.DISCONNECTED
-        sessionScope.cancel()
+        lifecycleMutex.withLock {
+            _status.value = KernelStatus.DISCONNECTED
+            sessionScope.cancel()
 
         runCatching {
             writer?.write("__JG_EXIT__")
@@ -254,6 +270,7 @@ class SubprocessPythonSession(
 
         runnerTempFile?.delete()
         runnerTempFile = null
+        }
     }
 
     fun forceKill() {
@@ -505,10 +522,11 @@ except Exception:
     pass
 
 # 4. Jörmungandr Studio Bridge Python SDK
+__JG_BRIDGE_TOKEN = "${org.jormungandr.core.util.SecurityEscaper.escapePythonString(JupyterIdeActionBridge.BRIDGE_TOKEN)}"
 class _JormungandrSdk:
     @staticmethod
     def _trigger(action, **kwargs):
-        payload = {"action": action, **kwargs}
+        payload = {"action": action, "bridge_token": __JG_BRIDGE_TOKEN, **kwargs}
         print("__JG_IDE_ACTION__" + json.dumps(payload) + "__JG_IDE_ACTION_END__", flush=True)
 
     @classmethod
@@ -584,15 +602,67 @@ sys.modules["jormungandr"] = _jm_mod
 cell_globals["jormungandr"] = _jm_mod
 cell_globals["jm"] = _jm_mod
 
+def _jg_safe_input(prompt=""):
+    raise EOFError(f"Interactive stdin input() is not supported in headless cell execution (prompt: {prompt!r}).")
+
+builtins.input = _jg_safe_input
+try:
+    import getpass
+    getpass.getpass = _jg_safe_input
+except Exception:
+    pass
+
+class _JgCapturedIO:
+    def __init__(self, stdout, stderr):
+        self.stdout = stdout
+        self.stderr = stderr
+    def show(self):
+        if self.stdout: print(self.stdout, end="")
+        if self.stderr: print(self.stderr, file=sys.stderr, end="")
+    def __repr__(self):
+        return f"<CapturedIO stdout={len(self.stdout)} chars, stderr={len(self.stderr)} chars>"
+
+def _jg_exec_capture(body, var_name=None):
+    import contextlib
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+        exec(compile(body, '<capture>', 'exec'), cell_globals)
+    if var_name:
+        cell_globals[var_name] = _JgCapturedIO(out_buf.getvalue(), err_buf.getvalue())
+
 def _jg_preprocess_code(raw):
+    import time as _jg_time
     lines = raw.splitlines()
+    if lines:
+        first = lines[0].strip()
+        body = '\n'.join(lines[1:])
+        if first in ('%%bash', '%%sh'):
+            return f"import subprocess\n_jg_r = subprocess.run({repr(body)}, shell=True, capture_output=True, text=True)\nif _jg_r.stdout: print(_jg_r.stdout, end='')\nif _jg_r.stderr: print(_jg_r.stderr, file=sys.stderr, end='')"
+        if first.startswith('%%writefile'):
+            rest = first.removePrefix('%%writefile').strip() if hasattr(first, 'removePrefix') else first[len('%%writefile'):].strip()
+            append_mode = rest.startswith('-a ')
+            target_path = (rest[3:] if append_mode else rest).strip().strip('"').strip("'")
+            mode = 'a' if append_mode else 'w'
+            action = 'Appending to' if append_mode else 'Writing'
+            return f"with open({repr(target_path)}, {repr(mode)}, encoding='utf-8') as _jg_f:\n    _jg_f.write({repr(body + ('\n' if body else ''))})\nprint({repr(f'{action} {target_path}')})"
+        if first.startswith('%%capture'):
+            parts = first.split()
+            var_name = parts[1] if len(parts) > 1 and not parts[1].startswith('--') else None
+            return f"_jg_exec_capture({repr(body)}, {repr(var_name)})"
+        if first == '%%time' or first.startswith('%%time '):
+            return f"import time as _jg_t\n_jg_w0, _jg_c0 = _jg_t.perf_counter(), _jg_t.process_time()\n{body}\nprint(f'CPU times: {{(_jg_t.process_time() - _jg_c0)*1000:.2f}} ms | Wall time: {{(_jg_t.perf_counter() - _jg_w0)*1000:.2f}} ms')"
+        if first.startswith('%%'):
+            return f"# Magic {first}\n{body}"
+
     out = []
     for line in lines:
         s = line.strip()
-        if s.startswith('%matplotlib'):
+        if s.startswith('%matplotlib') or s.startswith('%load_ext') or s.startswith('%autoreload'):
             out.append("# " + line)
         elif s.startswith('%time '):
-            out.append(line.replace('%time ', '', 1))
+            stmt = line[line.index('%time ') + 6:]
+            indent = line[:len(line) - len(line.lstrip())]
+            out.append(f"{indent}import time as _jg_t; _jg_w0 = _jg_t.perf_counter(); {stmt.strip()}; print(f'Wall time: {{(_jg_t.perf_counter() - _jg_w0)*1000:.2f}} ms')")
         elif s.startswith('%'):
             out.append("# " + line)
         elif s.startswith('!'):

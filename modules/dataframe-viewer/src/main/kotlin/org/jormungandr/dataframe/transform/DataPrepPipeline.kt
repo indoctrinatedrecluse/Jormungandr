@@ -468,28 +468,31 @@ class DataPrepPipeline(
         sb.appendLine("    df = df.copy()")
         sb.appendLine()
 
+        val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
         for (step in steps) {
             when (step) {
                 is DataPrepStep.DropNa -> {
-                    val subsetParam = if (step.columns.isNotEmpty()) "subset=${step.columns.map { "'$it'" }}" else ""
+                    val subsetParam = if (step.columns.isNotEmpty()) "subset=${step.columns.map { "'${escPy(it)}'" }}" else ""
                     val howParam = "how='${step.how.name.lowercase()}'"
                     val params = listOf(subsetParam, howParam).filter { it.isNotBlank() }.joinToString(", ")
-                    sb.appendLine("    # ${step.description}")
+                    sb.appendLine("    # ${step.description.replace("\n", " ")}")
                     sb.appendLine("    df = df.dropna($params)")
                 }
                 is DataPrepStep.FillNa -> {
-                    sb.appendLine("    # ${step.description}")
+                    val c = escPy(step.column)
+                    sb.appendLine("    # ${step.description.replace("\n", " ")}")
                     when (step.strategy) {
-                        FillStrategy.CONSTANT -> sb.appendLine("    df['${step.column}'] = df['${step.column}'].fillna('${step.constantValue}')")
-                        FillStrategy.MEAN -> sb.appendLine("    df['${step.column}'] = df['${step.column}'].fillna(df['${step.column}'].mean())")
-                        FillStrategy.MEDIAN -> sb.appendLine("    df['${step.column}'] = df['${step.column}'].fillna(df['${step.column}'].median())")
-                        FillStrategy.MODE -> sb.appendLine("    df['${step.column}'] = df['${step.column}'].fillna(df['${step.column}'].mode()[0])")
-                        FillStrategy.FORWARD_FILL -> sb.appendLine("    df['${step.column}'] = df['${step.column}'].ffill()")
-                        FillStrategy.BACKWARD_FILL -> sb.appendLine("    df['${step.column}'] = df['${step.column}'].bfill()")
+                        FillStrategy.CONSTANT -> sb.appendLine("    df['$c'] = df['$c'].fillna('${escPy(step.constantValue)}')")
+                        FillStrategy.MEAN -> sb.appendLine("    df['$c'] = df['$c'].fillna(df['$c'].mean())")
+                        FillStrategy.MEDIAN -> sb.appendLine("    df['$c'] = df['$c'].fillna(df['$c'].median())")
+                        FillStrategy.MODE -> sb.appendLine("    df['$c'] = df['$c'].fillna(df['$c'].mode()[0])")
+                        FillStrategy.FORWARD_FILL -> sb.appendLine("    df['$c'] = df['$c'].ffill()")
+                        FillStrategy.BACKWARD_FILL -> sb.appendLine("    df['$c'] = df['$c'].bfill()")
                     }
                 }
                 is DataPrepStep.TypeCast -> {
-                    sb.appendLine("    # ${step.description}")
+                    val c = escPy(step.column)
+                    sb.appendLine("    # ${step.description.replace("\n", " ")}")
                     val pyType = when (step.targetType) {
                         DataTypeCategory.INTEGER -> "'int64'"
                         DataTypeCategory.FLOAT -> "'float64'"
@@ -499,63 +502,66 @@ class DataPrepPipeline(
                         else -> "'object'"
                     }
                     if (step.targetType == DataTypeCategory.DATETIME) {
-                        sb.appendLine("    df['${step.column}'] = pd.to_datetime(df['${step.column}'])")
+                        sb.appendLine("    df['$c'] = pd.to_datetime(df['$c'])")
                     } else {
-                        sb.appendLine("    df['${step.column}'] = df['${step.column}'].astype($pyType)")
+                        sb.appendLine("    df['$c'] = df['$c'].astype($pyType)")
                     }
                 }
                 is DataPrepStep.StringClean -> {
-                    sb.appendLine("    # ${step.description}")
+                    val c = escPy(step.column)
+                    sb.appendLine("    # ${step.description.replace("\n", " ")}")
                     when (step.operation) {
-                        StringCleanOp.TRIM -> sb.appendLine("    df['${step.column}'] = df['${step.column}'].str.strip()")
-                        StringCleanOp.LOWERCASE -> sb.appendLine("    df['${step.column}'] = df['${step.column}'].str.lower()")
-                        StringCleanOp.UPPERCASE -> sb.appendLine("    df['${step.column}'] = df['${step.column}'].str.upper()")
-                        StringCleanOp.TITLECASE -> sb.appendLine("    df['${step.column}'] = df['${step.column}'].str.title()")
-                        StringCleanOp.REMOVE_PUNCTUATION -> sb.appendLine("    df['${step.column}'] = df['${step.column}'].str.replace(r'[^\\w\\s]', '', regex=True)")
-                        StringCleanOp.REGEX_REPLACE -> sb.appendLine("    df['${step.column}'] = df['${step.column}'].str.replace(r'${step.regexPattern}', '${step.replacement}', regex=True)")
+                        StringCleanOp.TRIM -> sb.appendLine("    df['$c'] = df['$c'].str.strip()")
+                        StringCleanOp.LOWERCASE -> sb.appendLine("    df['$c'] = df['$c'].str.lower()")
+                        StringCleanOp.UPPERCASE -> sb.appendLine("    df['$c'] = df['$c'].str.upper()")
+                        StringCleanOp.TITLECASE -> sb.appendLine("    df['$c'] = df['$c'].str.title()")
+                        StringCleanOp.REMOVE_PUNCTUATION -> sb.appendLine("    df['$c'] = df['$c'].str.replace(r'[^\\w\\s]', '', regex=True)")
+                        StringCleanOp.REGEX_REPLACE -> sb.appendLine("    df['$c'] = df['$c'].str.replace('${escPy(step.regexPattern)}', '${escPy(step.replacement)}', regex=True)")
                     }
                 }
                 is DataPrepStep.NumericalScale -> {
-                    sb.appendLine("    # ${step.description}")
+                    val c = escPy(step.column)
+                    sb.appendLine("    # ${step.description.replace("\n", " ")}")
                     when (step.method) {
-                        ScaleMethod.MIN_MAX -> sb.appendLine("    df['${step.column}'] = (df['${step.column}'] - df['${step.column}'].min()) / (df['${step.column}'].max() - df['${step.column}'].min())")
-                        ScaleMethod.Z_SCORE -> sb.appendLine("    df['${step.column}'] = (df['${step.column}'] - df['${step.column}'].mean()) / df['${step.column}'].std()")
-                        ScaleMethod.LOG1P -> sb.appendLine("    df['${step.column}'] = np.log1p(df['${step.column}'].clip(lower=0))")
+                        ScaleMethod.MIN_MAX -> sb.appendLine("    df['$c'] = (df['$c'] - df['$c'].min()) / (df['$c'].max() - df['$c'].min())")
+                        ScaleMethod.Z_SCORE -> sb.appendLine("    df['$c'] = (df['$c'] - df['$c'].mean()) / df['$c'].std()")
+                        ScaleMethod.LOG1P -> sb.appendLine("    df['$c'] = np.log1p(df['$c'].clip(lower=0))")
                     }
                 }
                 is DataPrepStep.OutlierClip -> {
-                    sb.appendLine("    # ${step.description}")
+                    val c = escPy(step.column)
+                    sb.appendLine("    # ${step.description.replace("\n", " ")}")
                     when (step.method) {
                         ClipMethod.IQR_1_5 -> {
-                            sb.appendLine("    q25, q75 = df['${step.column}'].quantile([0.25, 0.75])")
+                            sb.appendLine("    q25, q75 = df['$c'].quantile([0.25, 0.75])")
                             sb.appendLine("    iqr = q75 - q25")
-                            sb.appendLine("    df['${step.column}'] = df['${step.column}'].clip(lower=q25 - 1.5 * iqr, upper=q75 + 1.5 * iqr)")
+                            sb.appendLine("    df['$c'] = df['$c'].clip(lower=q25 - 1.5 * iqr, upper=q75 + 1.5 * iqr)")
                         }
                         ClipMethod.Z_SCORE_3 -> {
-                            sb.appendLine("    mean, std = df['${step.column}'].mean(), df['${step.column}'].std()")
-                            sb.appendLine("    df['${step.column}'] = df['${step.column}'].clip(lower=mean - 3 * std, upper=mean + 3 * std)")
+                            sb.appendLine("    mean, std = df['$c'].mean(), df['$c'].std()")
+                            sb.appendLine("    df['$c'] = df['$c'].clip(lower=mean - 3 * std, upper=mean + 3 * std)")
                         }
                         ClipMethod.CUSTOM_BOUNDS -> {
-                            sb.appendLine("    df['${step.column}'] = df['${step.column}'].clip(lower=${step.lowerBound ?: "None"}, upper=${step.upperBound ?: "None"})")
+                            sb.appendLine("    df['$c'] = df['$c'].clip(lower=${step.lowerBound ?: "None"}, upper=${step.upperBound ?: "None"})")
                         }
                     }
                 }
                 is DataPrepStep.Deduplicate -> {
-                    val subsetParam = if (step.subsetColumns.isNotEmpty()) "subset=${step.subsetColumns.map { "'$it'" }}" else ""
-                    sb.appendLine("    # ${step.description}")
+                    val subsetParam = if (step.subsetColumns.isNotEmpty()) "subset=${step.subsetColumns.map { "'${escPy(it)}'" }}" else ""
+                    sb.appendLine("    # ${step.description.replace("\n", " ")}")
                     sb.appendLine("    df = df.drop_duplicates($subsetParam)")
                 }
                 is DataPrepStep.OneHotEncode -> {
-                    sb.appendLine("    # ${step.description}")
-                    sb.appendLine("    df = pd.get_dummies(df, columns=['${step.column}'], dtype=int)")
+                    sb.appendLine("    # ${step.description.replace("\n", " ")}")
+                    sb.appendLine("    df = pd.get_dummies(df, columns=['${escPy(step.column)}'], dtype=int)")
                 }
                 is DataPrepStep.RenameColumn -> {
-                    sb.appendLine("    # ${step.description}")
-                    sb.appendLine("    df = df.rename(columns={'${step.oldName}': '${step.newName}'})")
+                    sb.appendLine("    # ${step.description.replace("\n", " ")}")
+                    sb.appendLine("    df = df.rename(columns={'${escPy(step.oldName)}': '${escPy(step.newName)}'})")
                 }
                 is DataPrepStep.DropColumn -> {
-                    sb.appendLine("    # ${step.description}")
-                    sb.appendLine("    df = df.drop(columns=${step.columns.map { "'$it'" }})")
+                    sb.appendLine("    # ${step.description.replace("\n", " ")}")
+                    sb.appendLine("    df = df.drop(columns=${step.columns.map { "'${escPy(it)}'" }})")
                 }
             }
             sb.appendLine()
@@ -579,20 +585,22 @@ class DataPrepPipeline(
         sb.appendLine("    return (")
         sb.appendLine("        df")
 
+        val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
         for (step in steps) {
             when (step) {
                 is DataPrepStep.DropNa -> {
-                    val cols = if (step.columns.isNotEmpty()) "subset=${step.columns.map { "\"$it\"" }}" else ""
+                    val cols = if (step.columns.isNotEmpty()) "subset=${step.columns.map { "\"${escPy(it)}\"" }}" else ""
                     sb.appendLine("        .drop_nulls($cols)")
                 }
                 is DataPrepStep.FillNa -> {
+                    val c = escPy(step.column)
                     when (step.strategy) {
-                        FillStrategy.CONSTANT -> sb.appendLine("        .with_columns(pl.col(\"${step.column}\").fill_null(\"${step.constantValue}\"))")
-                        FillStrategy.MEAN -> sb.appendLine("        .with_columns(pl.col(\"${step.column}\").fill_null(pl.col(\"${step.column}\").mean()))")
-                        FillStrategy.MEDIAN -> sb.appendLine("        .with_columns(pl.col(\"${step.column}\").fill_null(pl.col(\"${step.column}\").median()))")
-                        FillStrategy.FORWARD_FILL -> sb.appendLine("        .with_columns(pl.col(\"${step.column}\").forward_fill())")
-                        FillStrategy.BACKWARD_FILL -> sb.appendLine("        .with_columns(pl.col(\"${step.column}\").backward_fill())")
-                        else -> sb.appendLine("        .with_columns(pl.col(\"${step.column}\").fill_null(\"${step.constantValue}\"))")
+                        FillStrategy.CONSTANT -> sb.appendLine("        .with_columns(pl.col(\"$c\").fill_null(\"${escPy(step.constantValue)}\"))")
+                        FillStrategy.MEAN -> sb.appendLine("        .with_columns(pl.col(\"$c\").fill_null(pl.col(\"$c\").mean()))")
+                        FillStrategy.MEDIAN -> sb.appendLine("        .with_columns(pl.col(\"$c\").fill_null(pl.col(\"$c\").median()))")
+                        FillStrategy.FORWARD_FILL -> sb.appendLine("        .with_columns(pl.col(\"$c\").forward_fill())")
+                        FillStrategy.BACKWARD_FILL -> sb.appendLine("        .with_columns(pl.col(\"$c\").backward_fill())")
+                        else -> sb.appendLine("        .with_columns(pl.col(\"$c\").fill_null(\"${escPy(step.constantValue)}\"))")
                     }
                 }
                 is DataPrepStep.TypeCast -> {
@@ -604,40 +612,42 @@ class DataPrepPipeline(
                         DataTypeCategory.DATETIME -> "pl.Datetime"
                         else -> "pl.Utf8"
                     }
-                    sb.appendLine("        .with_columns(pl.col(\"${step.column}\").cast($plType))")
+                    sb.appendLine("        .with_columns(pl.col(\"${escPy(step.column)}\").cast($plType))")
                 }
                 is DataPrepStep.StringClean -> {
+                    val c = escPy(step.column)
                     when (step.operation) {
-                        StringCleanOp.TRIM -> sb.appendLine("        .with_columns(pl.col(\"${step.column}\").str.strip_chars())")
-                        StringCleanOp.LOWERCASE -> sb.appendLine("        .with_columns(pl.col(\"${step.column}\").str.to_lowercase())")
-                        StringCleanOp.UPPERCASE -> sb.appendLine("        .with_columns(pl.col(\"${step.column}\").str.to_uppercase())")
-                        StringCleanOp.TITLECASE -> sb.appendLine("        .with_columns(pl.col(\"${step.column}\").str.to_titlecase())")
-                        StringCleanOp.REMOVE_PUNCTUATION -> sb.appendLine("        .with_columns(pl.col(\"${step.column}\").str.replace_all(r\"[^\\w\\s]\", \"\"))")
-                        StringCleanOp.REGEX_REPLACE -> sb.appendLine("        .with_columns(pl.col(\"${step.column}\").str.replace_all(r\"${step.regexPattern}\", \"${step.replacement}\"))")
+                        StringCleanOp.TRIM -> sb.appendLine("        .with_columns(pl.col(\"$c\").str.strip_chars())")
+                        StringCleanOp.LOWERCASE -> sb.appendLine("        .with_columns(pl.col(\"$c\").str.to_lowercase())")
+                        StringCleanOp.UPPERCASE -> sb.appendLine("        .with_columns(pl.col(\"$c\").str.to_uppercase())")
+                        StringCleanOp.TITLECASE -> sb.appendLine("        .with_columns(pl.col(\"$c\").str.to_titlecase())")
+                        StringCleanOp.REMOVE_PUNCTUATION -> sb.appendLine("        .with_columns(pl.col(\"$c\").str.replace_all(r\"[^\\w\\s]\", \"\"))")
+                        StringCleanOp.REGEX_REPLACE -> sb.appendLine("        .with_columns(pl.col(\"$c\").str.replace_all(\"${escPy(step.regexPattern)}\", \"${escPy(step.replacement)}\"))")
                     }
                 }
                 is DataPrepStep.NumericalScale -> {
+                    val c = escPy(step.column)
                     when (step.method) {
-                        ScaleMethod.MIN_MAX -> sb.appendLine("        .with_columns((pl.col(\"${step.column}\") - pl.col(\"${step.column}\").min()) / (pl.col(\"${step.column}\").max() - pl.col(\"${step.column}\").min()))")
-                        ScaleMethod.Z_SCORE -> sb.appendLine("        .with_columns((pl.col(\"${step.column}\") - pl.col(\"${step.column}\").mean()) / pl.col(\"${step.column}\").std())")
-                        ScaleMethod.LOG1P -> sb.appendLine("        .with_columns((pl.col(\"${step.column}\") + 1).log())")
+                        ScaleMethod.MIN_MAX -> sb.appendLine("        .with_columns((pl.col(\"$c\") - pl.col(\"$c\").min()) / (pl.col(\"$c\").max() - pl.col(\"$c\").min()))")
+                        ScaleMethod.Z_SCORE -> sb.appendLine("        .with_columns((pl.col(\"$c\") - pl.col(\"$c\").mean()) / pl.col(\"$c\").std())")
+                        ScaleMethod.LOG1P -> sb.appendLine("        .with_columns((pl.col(\"$c\") + 1).log())")
                     }
                 }
                 is DataPrepStep.OutlierClip -> {
-                    sb.appendLine("        .with_columns(pl.col(\"${step.column}\").clip(${step.lowerBound ?: "None"}, ${step.upperBound ?: "None"}))")
+                    sb.appendLine("        .with_columns(pl.col(\"${escPy(step.column)}\").clip(${step.lowerBound ?: "None"}, ${step.upperBound ?: "None"}))")
                 }
                 is DataPrepStep.Deduplicate -> {
-                    val subsetParam = if (step.subsetColumns.isNotEmpty()) "subset=${step.subsetColumns.map { "\"$it\"" }}" else ""
+                    val subsetParam = if (step.subsetColumns.isNotEmpty()) "subset=${step.subsetColumns.map { "\"${escPy(it)}\"" }}" else ""
                     sb.appendLine("        .unique($subsetParam)")
                 }
                 is DataPrepStep.OneHotEncode -> {
-                    sb.appendLine("        .to_dummies(columns=[\"${step.column}\"])")
+                    sb.appendLine("        .to_dummies(columns=[\"${escPy(step.column)}\"])")
                 }
                 is DataPrepStep.RenameColumn -> {
-                    sb.appendLine("        .rename({\"${step.oldName}\": \"${step.newName}\"})")
+                    sb.appendLine("        .rename({\"${escPy(step.oldName)}\": \"${escPy(step.newName)}\"})")
                 }
                 is DataPrepStep.DropColumn -> {
-                    sb.appendLine("        .drop(${step.columns.map { "\"$it\"" }})")
+                    sb.appendLine("        .drop(${step.columns.map { "\"${escPy(it)}\"" }})")
                 }
             }
         }
@@ -647,13 +657,16 @@ class DataPrepPipeline(
     }
 
     /**
-     * Generates standard SQL transformations.
+     * Generates standard SQL transformations (DuckDB-compatible CTE pipeline).
      */
     fun generateSqlCode(tableName: String = "source_table"): String {
+        val escSqlId = { name: String -> org.jormungandr.core.util.SecurityEscaper.quoteSqlIdentifier(name) }
+        val escSqlLit = org.jormungandr.core.util.SecurityEscaper::escapeSqlStringLiteral
+
         val sb = StringBuilder()
         sb.appendLine("-- Jörmungandr SQL Transformation Pipeline")
         sb.appendLine("WITH step_0 AS (")
-        sb.appendLine("    SELECT * FROM $tableName")
+        sb.appendLine("    SELECT * FROM ${escSqlId(tableName)}")
         sb.appendLine(")")
 
         var stepNum = 1
@@ -663,9 +676,10 @@ class DataPrepPipeline(
             sb.appendLine(", $currStep AS (")
             when (step) {
                 is DataPrepStep.DropNa -> {
-                    val targets = if (step.columns.isNotEmpty()) step.columns else listOf("*")
                     val cond = if (step.columns.isNotEmpty()) {
-                        step.columns.joinToString(if (step.how == DropNaHow.ANY) " AND " else " OR ") { "$it IS NOT NULL" }
+                        step.columns.joinToString(if (step.how == DropNaHow.ANY) " AND " else " OR ") {
+                            "${escSqlId(it)} IS NOT NULL"
+                        }
                     } else {
                         "1=1"
                     }
@@ -673,9 +687,9 @@ class DataPrepPipeline(
                 }
                 is DataPrepStep.Deduplicate -> {
                     if (step.subsetColumns.isNotEmpty()) {
-                        val part = step.subsetColumns.joinToString(", ")
+                        val part = step.subsetColumns.joinToString(", ") { escSqlId(it) }
                         sb.appendLine("    SELECT * FROM (")
-                        sb.appendLine("        SELECT *, ROW_NUMBER() OVER (PARTITION BY $part ORDER BY 1) as __rn")
+                        sb.appendLine("        SELECT *, ROW_NUMBER() OVER (PARTITION BY $part ORDER BY 1) AS __rn")
                         sb.appendLine("        FROM $prevStep")
                         sb.appendLine("    ) WHERE __rn = 1")
                     } else {
@@ -683,11 +697,73 @@ class DataPrepPipeline(
                     }
                 }
                 is DataPrepStep.DropColumn -> {
-                    sb.appendLine("    -- Dropped: ${step.columns.joinToString()}")
-                    sb.appendLine("    SELECT * FROM $prevStep")
+                    val excluded = step.columns.joinToString(", ") { escSqlId(it) }
+                    sb.appendLine("    SELECT * EXCLUDE ($excluded) FROM $prevStep")
                 }
-                else -> {
-                    sb.appendLine("    -- ${step.description}")
+                is DataPrepStep.RenameColumn -> {
+                    val oldId = escSqlId(step.oldName)
+                    val newId = escSqlId(step.newName)
+                    sb.appendLine("    SELECT * EXCLUDE ($oldId), $oldId AS $newId FROM $prevStep")
+                }
+                is DataPrepStep.FillNa -> {
+                    val colId = escSqlId(step.column)
+                    val replacementExpr = when (step.strategy) {
+                        FillStrategy.CONSTANT -> "'${escSqlLit(step.constantValue)}'"
+                        FillStrategy.MEAN -> "AVG($colId) OVER ()"
+                        FillStrategy.MEDIAN -> "MEDIAN($colId) OVER ()"
+                        FillStrategy.MODE -> "MODE($colId) OVER ()"
+                        FillStrategy.FORWARD_FILL -> "LAST_VALUE($colId IGNORE NULLS) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+                        FillStrategy.BACKWARD_FILL -> "FIRST_VALUE($colId IGNORE NULLS) OVER (ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)"
+                    }
+                    sb.appendLine("    SELECT * REPLACE (COALESCE($colId, $replacementExpr) AS $colId) FROM $prevStep")
+                }
+                is DataPrepStep.TypeCast -> {
+                    val colId = escSqlId(step.column)
+                    val sqlType = when (step.targetType) {
+                        DataTypeCategory.INTEGER -> "BIGINT"
+                        DataTypeCategory.FLOAT -> "DOUBLE"
+                        DataTypeCategory.BOOLEAN -> "BOOLEAN"
+                        DataTypeCategory.DATETIME -> "TIMESTAMP"
+                        else -> "VARCHAR"
+                    }
+                    sb.appendLine("    SELECT * REPLACE (TRY_CAST($colId AS $sqlType) AS $colId) FROM $prevStep")
+                }
+                is DataPrepStep.StringClean -> {
+                    val colId = escSqlId(step.column)
+                    val expr = when (step.operation) {
+                        StringCleanOp.TRIM -> "TRIM($colId)"
+                        StringCleanOp.LOWERCASE -> "LOWER($colId)"
+                        StringCleanOp.UPPERCASE -> "UPPER($colId)"
+                        StringCleanOp.TITLECASE -> "INITCAP($colId)"
+                        StringCleanOp.REMOVE_PUNCTUATION -> "REGEXP_REPLACE($colId, '[^\\w\\s]', '', 'g')"
+                        StringCleanOp.REGEX_REPLACE -> "REGEXP_REPLACE($colId, '${escSqlLit(step.regexPattern)}', '${escSqlLit(step.replacement)}', 'g')"
+                    }
+                    sb.appendLine("    SELECT * REPLACE ($expr AS $colId) FROM $prevStep")
+                }
+                is DataPrepStep.NumericalScale -> {
+                    val colId = escSqlId(step.column)
+                    val expr = when (step.method) {
+                        ScaleMethod.MIN_MAX -> "($colId - MIN($colId) OVER ()) / NULLIF(MAX($colId) OVER () - MIN($colId) OVER (), 0)"
+                        ScaleMethod.Z_SCORE -> "($colId - AVG($colId) OVER ()) / NULLIF(STDDEV_SAMP($colId) OVER (), 0)"
+                        ScaleMethod.LOG1P -> "LN(1 + GREATEST($colId, 0))"
+                    }
+                    sb.appendLine("    SELECT * REPLACE ($expr AS $colId) FROM $prevStep")
+                }
+                is DataPrepStep.OutlierClip -> {
+                    val colId = escSqlId(step.column)
+                    val expr = when (step.method) {
+                        ClipMethod.CUSTOM_BOUNDS -> {
+                            val lo = step.lowerBound?.let { "GREATEST($colId, $it)" } ?: colId
+                            step.upperBound?.let { "LEAST($lo, $it)" } ?: lo
+                        }
+                        ClipMethod.IQR_1_5 -> "LEAST(GREATEST($colId, QUANTILE_CONT($colId, 0.25) OVER () - 1.5 * (QUANTILE_CONT($colId, 0.75) OVER () - QUANTILE_CONT($colId, 0.25) OVER ())), QUANTILE_CONT($colId, 0.75) OVER () + 1.5 * (QUANTILE_CONT($colId, 0.75) OVER () - QUANTILE_CONT($colId, 0.25) OVER ()))"
+                        ClipMethod.Z_SCORE_3 -> "LEAST(GREATEST($colId, AVG($colId) OVER () - 3 * STDDEV_SAMP($colId) OVER ()), AVG($colId) OVER () + 3 * STDDEV_SAMP($colId) OVER ())"
+                    }
+                    sb.appendLine("    SELECT * REPLACE ($expr AS $colId) FROM $prevStep")
+                }
+                is DataPrepStep.OneHotEncode -> {
+                    val colId = escSqlId(step.column)
+                    sb.appendLine("    -- One-Hot Encode $colId (DuckDB PIVOT / CASE expansion)")
                     sb.appendLine("    SELECT * FROM $prevStep")
                 }
             }

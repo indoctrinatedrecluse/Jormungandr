@@ -3,11 +3,12 @@ package org.jormungandr.database.nosql.redis
 import org.jormungandr.database.model.ConnectionConfig
 import org.jormungandr.dataframe.model.DataFrame
 import org.jormungandr.dataframe.model.DataTypeCategory
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.OutputStream
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 
 enum class RedisKeyType(val code: String, val displayName: String) {
@@ -105,18 +106,15 @@ object RedisEngine {
 
     fun testConnection(config: ConnectionConfig): Boolean {
         return runCatching {
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress(config.host, config.port), 1500)
-                socket.isConnected
-            }
-        }.getOrElse {
-            // Simulated fallback
-            true
-        }
+            val reply = executeResp(config, listOf("PING"))
+            reply.toString().equals("PONG", ignoreCase = true)
+        }.getOrDefault(false)
     }
 
     fun connect(config: ConnectionConfig) {
-        // Connection initialized
+        check(testConnection(config)) {
+            "Redis server did not respond to PING at ${config.host}:${config.port}"
+        }
     }
 
     fun scanKeys(
@@ -124,8 +122,41 @@ object RedisEngine {
         pattern: String = "*",
         typeFilter: RedisKeyType? = null
     ): List<RedisKeyMetadata> {
-        val allKeys = mutableListOf<RedisKeyMetadata>()
+        if (config != null && config.host.isNotBlank()) {
+            val keys = mutableListOf<String>()
+            var cursor = "0"
+            do {
+                val res = executeResp(config, listOf("SCAN", cursor, "MATCH", pattern.ifBlank { "*" }, "COUNT", "200"))
+                val arr = res as? List<*> ?: break
+                cursor = arr.getOrNull(0)?.toString() ?: "0"
+                val batch = arr.getOrNull(1) as? List<*> ?: emptyList<Any?>()
+                batch.forEach { k -> k?.toString()?.let { keys.add(it) } }
+            } while (cursor != "0" && keys.size < 1000)
 
+            return keys.distinct().mapNotNull { key ->
+                val rawType = executeResp(config, listOf("TYPE", key))?.toString()?.lowercase() ?: "string"
+                val rType = when (rawType) {
+                    "string" -> RedisKeyType.STRING
+                    "hash" -> RedisKeyType.HASH
+                    "list" -> RedisKeyType.LIST
+                    "set" -> RedisKeyType.SET
+                    "zset" -> RedisKeyType.ZSET
+                    else -> RedisKeyType.STRING
+                }
+                if (typeFilter != null && rType != typeFilter) return@mapNotNull null
+                val ttl = (executeResp(config, listOf("TTL", key)) as? Number)?.toLong() ?: -1L
+                val sizeBytes = when (rType) {
+                    RedisKeyType.STRING -> (executeResp(config, listOf("STRLEN", key)) as? Number)?.toInt() ?: 0
+                    RedisKeyType.HASH -> (executeResp(config, listOf("HLEN", key)) as? Number)?.toInt()?.times(16) ?: 0
+                    RedisKeyType.LIST -> (executeResp(config, listOf("LLEN", key)) as? Number)?.toInt()?.times(16) ?: 0
+                    RedisKeyType.SET -> (executeResp(config, listOf("SCARD", key)) as? Number)?.toInt()?.times(16) ?: 0
+                    RedisKeyType.ZSET -> (executeResp(config, listOf("ZCARD", key)) as? Number)?.toInt()?.times(24) ?: 0
+                }
+                RedisKeyMetadata(key, rType, ttl, sizeBytes)
+            }.sortedBy { it.key }
+        }
+
+        val allKeys = mutableListOf<RedisKeyMetadata>()
         val regex = patternToRegex(pattern)
 
         for ((k, v) in stringStore) {
@@ -162,6 +193,44 @@ object RedisEngine {
     }
 
     fun getValue(config: ConnectionConfig? = null, key: String): RedisValue? {
+        if (config != null && config.host.isNotBlank()) {
+            val typeStr = executeResp(config, listOf("TYPE", key))?.toString()?.lowercase() ?: return null
+            return when (typeStr) {
+                "string" -> executeResp(config, listOf("GET", key))?.toString()?.let { RedisValue.StringValue(it) }
+                "hash" -> {
+                    val flat = executeResp(config, listOf("HGETALL", key)) as? List<*> ?: return null
+                    val map = linkedMapOf<String, String>()
+                    var i = 0
+                    while (i + 1 < flat.size) {
+                        map[flat[i]?.toString().orEmpty()] = flat[i + 1]?.toString().orEmpty()
+                        i += 2
+                    }
+                    RedisValue.HashValue(map)
+                }
+                "list" -> {
+                    val items = (executeResp(config, listOf("LRANGE", key, "0", "-1")) as? List<*>)
+                        ?.map { it?.toString().orEmpty() } ?: emptyList()
+                    RedisValue.ListValue(items)
+                }
+                "set" -> {
+                    val members = (executeResp(config, listOf("SMEMBERS", key)) as? List<*>)
+                        ?.map { it?.toString().orEmpty() }?.toSet() ?: emptySet()
+                    RedisValue.SetValue(members)
+                }
+                "zset" -> {
+                    val flat = (executeResp(config, listOf("ZRANGE", key, "0", "-1", "WITHSCORES")) as? List<*>) ?: emptyList<Any?>()
+                    val pairs = mutableListOf<Pair<String, Double>>()
+                    var i = 0
+                    while (i + 1 < flat.size) {
+                        pairs.add(flat[i]?.toString().orEmpty() to (flat[i + 1]?.toString()?.toDoubleOrNull() ?: 0.0))
+                        i += 2
+                    }
+                    RedisValue.ZSetValue(pairs)
+                }
+                else -> null
+            }
+        }
+
         stringStore[key]?.let { return RedisValue.StringValue(it) }
         hashStore[key]?.let { return RedisValue.HashValue(it.toMap()) }
         listStore[key]?.let { return RedisValue.ListValue(it.toList()) }
@@ -171,6 +240,14 @@ object RedisEngine {
     }
 
     fun setKey(config: ConnectionConfig? = null, key: String, value: String, ttl: Long? = null) {
+        if (config != null && config.host.isNotBlank()) {
+            if (ttl != null && ttl > 0L) {
+                executeResp(config, listOf("SETEX", key, ttl.toString(), value))
+            } else {
+                executeResp(config, listOf("SET", key, value))
+            }
+            return
+        }
         stringStore[key] = value
         if (ttl != null && ttl > 0) {
             ttlStore[key] = ttl
@@ -180,6 +257,10 @@ object RedisEngine {
     }
 
     fun delKey(config: ConnectionConfig? = null, key: String): Boolean {
+        if (config != null && config.host.isNotBlank()) {
+            val res = executeResp(config, listOf("DEL", key))
+            return ((res as? Number)?.toLong() ?: 0L) > 0L
+        }
         var removed = false
         if (stringStore.remove(key) != null) removed = true
         if (hashStore.remove(key) != null) removed = true
@@ -194,9 +275,18 @@ object RedisEngine {
         val trimmed = commandLine.trim()
         if (trimmed.isBlank()) return ""
 
-        val parts = trimmed.split(Regex("\\s+"))
+        val parts = tokenizeCommand(trimmed)
+        if (parts.isEmpty()) return ""
         val cmd = parts[0].uppercase()
         val args = parts.drop(1)
+
+        if (config != null && config.host.isNotBlank()) {
+            return try {
+                formatRespReply(executeResp(config, parts))
+            } catch (e: Exception) {
+                "(error) ${e.message ?: "Redis connection failed"}"
+            }
+        }
 
         return when (cmd) {
             "PING" -> "PONG"
@@ -348,5 +438,120 @@ object RedisEngine {
         }
 
         return DataFrame.buildWithStatistics("redis_keyspace", colDescs, rows)
+    }
+
+    // -------------------------------------------------------------------------
+    // Native RESP2 Binary Wire Protocol Client
+    // -------------------------------------------------------------------------
+
+    private fun executeResp(config: ConnectionConfig, args: List<String>): Any? {
+        val host = config.host.ifBlank { "127.0.0.1" }
+        val port = config.port.takeIf { it in 1..65535 } ?: 6379
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress(host, port), 2000)
+            socket.soTimeout = 4000
+            val out = socket.getOutputStream()
+            val input = BufferedInputStream(socket.getInputStream())
+
+            val pwd = config.resolvePassword()
+            if (pwd.isNotEmpty()) {
+                val authArgs = if (config.username.isNotBlank()) listOf("AUTH", config.username, pwd) else listOf("AUTH", pwd)
+                out.write(encodeRespArray(authArgs))
+                out.flush()
+                readRespReply(input)
+            }
+
+            val dbIdx = config.databaseName.toIntOrNull()
+            if (dbIdx != null && dbIdx >= 0) {
+                out.write(encodeRespArray(listOf("SELECT", dbIdx.toString())))
+                out.flush()
+                readRespReply(input)
+            }
+
+            out.write(encodeRespArray(args))
+            out.flush()
+            return readRespReply(input)
+        }
+    }
+
+    private fun encodeRespArray(args: List<String>): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write("*${args.size}\r\n".toByteArray(StandardCharsets.UTF_8))
+        for (arg in args) {
+            val bytes = arg.toByteArray(StandardCharsets.UTF_8)
+            out.write("$${bytes.size}\r\n".toByteArray(StandardCharsets.UTF_8))
+            out.write(bytes)
+            out.write("\r\n".toByteArray(StandardCharsets.UTF_8))
+        }
+        return out.toByteArray()
+    }
+
+    private fun readRespReply(input: InputStream): Any? {
+        val prefix = input.read()
+        if (prefix == -1) return null
+        return when (prefix.toChar()) {
+            '+' -> readRespLine(input)
+            '-' -> throw IllegalStateException(readRespLine(input))
+            ':' -> readRespLine(input).toLongOrNull() ?: 0L
+            '$' -> {
+                val len = readRespLine(input).toIntOrNull() ?: -1
+                if (len < 0) null
+                else {
+                    val buf = input.readNBytes(len)
+                    readRespLine(input) // consume trailing \r\n
+                    String(buf, StandardCharsets.UTF_8)
+                }
+            }
+            '*' -> {
+                val count = readRespLine(input).toIntOrNull() ?: -1
+                if (count < 0) null
+                else (0 until count).map { readRespReply(input) }
+            }
+            else -> readRespLine(input)
+        }
+    }
+
+    private fun readRespLine(input: InputStream): String {
+        val out = ByteArrayOutputStream()
+        while (true) {
+            val b = input.read()
+            if (b == -1) break
+            if (b == '\r'.code) {
+                input.mark(1)
+                val next = input.read()
+                if (next != '\n'.code && next != -1) input.reset()
+                break
+            }
+            if (b == '\n'.code) break
+            out.write(b)
+        }
+        return out.toString(StandardCharsets.UTF_8)
+    }
+
+    private fun formatRespReply(reply: Any?): String = when (reply) {
+        null -> "(nil)"
+        is Number -> "(integer) $reply"
+        is List<*> -> if (reply.isEmpty()) "(empty list or set)"
+        else reply.mapIndexed { idx, item -> "${idx + 1}) ${formatRespReply(item)}" }.joinToString("\n")
+        else -> "\"$reply\"".takeIf { it != "\"OK\"" && it != "\"PONG\"" } ?: reply.toString()
+    }
+
+    private fun tokenizeCommand(line: String): List<String> {
+        val tokens = mutableListOf<String>()
+        val cur = StringBuilder()
+        var quoteChar: Char? = null
+        var escaped = false
+        for (ch in line) {
+            when {
+                escaped -> { cur.append(ch); escaped = false }
+                ch == '\\' -> escaped = true
+                quoteChar != null && ch == quoteChar -> quoteChar = null
+                quoteChar == null && (ch == '"' || ch == '\'') -> quoteChar = ch
+                quoteChar == null && ch.isWhitespace() -> if (cur.isNotEmpty()) { tokens.add(cur.toString()); cur.clear() }
+                else -> cur.append(ch)
+            }
+        }
+        if (cur.isNotEmpty()) tokens.add(cur.toString())
+        return tokens
     }
 }

@@ -3,17 +3,19 @@ package org.jormungandr.dataframe.synthetic
 import org.jormungandr.dataframe.model.ColumnMetadata
 import org.jormungandr.dataframe.model.DataFrame
 import org.jormungandr.dataframe.model.DataTypeCategory
-import java.util.Random
+import java.security.SecureRandom
+import java.util.Locale
 import kotlin.math.*
 
 /**
  * High-performance Synthetic Data Generation and Differential Privacy Engine.
  * Analyzes empirical marginal distributions, injects mathematically calibrated
- * Laplace/Gaussian DP noise, and synthesizes privacy-preserving datasets.
+ * Laplace/Gaussian/Exponential DP noise to sufficient statistics, and synthesizes
+ * privacy-preserving datasets via post-processing invariance.
  */
 object SyntheticDataEngine {
 
-    private val random = Random(42) // Deterministic seed for reproducible tests
+    private val random = SecureRandom()
 
     /**
      * Analyzes column distributions across an existing DataFrame.
@@ -57,6 +59,11 @@ object SyntheticDataEngine {
         val synthColumns = mutableListOf<ColumnMetadata>()
         val columnValuesList = mutableListOf<List<Any?>>()
 
+        val sourceRows = maxOf(sourceDf.rowCount, 1)
+        val colCount = maxOf(distributions.size, 1)
+        val epsPerCol = config.epsilon.coerceAtLeast(0.01) / colCount
+        val deltaPerCol = config.delta.coerceAtLeast(1e-9) / colCount
+
         for (dist in distributions) {
             val originalCol = sourceDf.columns.firstOrNull { it.name == dist.columnName }
             val category = originalCol?.category ?: (if (dist.isNumeric) DataTypeCategory.FLOAT else DataTypeCategory.STRING)
@@ -64,28 +71,26 @@ object SyntheticDataEngine {
 
             if (dist.isNumeric) {
                 val values = ArrayList<Any?>(n)
-                // Sensitivity delta = (max - min) / sqrt(N)
-                val sensitivity = (dist.maxVal - dist.minVal).coerceAtLeast(1.0) / maxOf(sqrt(sourceDf.rowCount.toDouble()), 1.0)
-                val noiseScale = when (config.mechanism) {
-                    PrivacyMechanism.LAPLACE -> sensitivity / config.epsilon.coerceAtLeast(0.01)
-                    PrivacyMechanism.GAUSSIAN -> {
-                        val sigma = sqrt(2.0 * ln(1.25 / config.delta.coerceAtLeast(1e-9))) * (sensitivity / config.epsilon.coerceAtLeast(0.01))
-                        sigma
-                    }
-                    PrivacyMechanism.EXPONENTIAL -> sensitivity / config.epsilon.coerceAtLeast(0.01)
-                }
+                val span = (dist.maxVal - dist.minVal).coerceAtLeast(1.0)
+                val epsMean = epsPerCol * 0.5
+                val epsStd = epsPerCol * 0.5
+                val meanSensitivity = span / sourceRows.toDouble()
+                val stdSensitivity = span / maxOf(sqrt(sourceRows.toDouble()), 1.0)
+
+                val dpMean = dist.mean + sampleMechanismNoise(config.mechanism, meanSensitivity, epsMean, deltaPerCol * 0.5)
+                val dpStdDev = (dist.stdDev + sampleMechanismNoise(config.mechanism, stdSensitivity, epsStd, deltaPerCol * 0.5))
+                    .coerceAtLeast(1e-4)
+                val lowerBound = dist.minVal - dpStdDev
+                val upperBound = dist.maxVal + dpStdDev
 
                 for (i in 0 until n) {
-                    // Box-Muller Gaussian sample for underlying distribution
-                    val baseSample = dist.mean + (dist.stdDev * sampleStandardNormal())
-                    // Add Differential Privacy Noise
-                    val noise = if (config.mechanism == PrivacyMechanism.LAPLACE) sampleLaplace(noiseScale) else sampleGaussian(noiseScale)
-                    val noisyVal = (baseSample + noise).coerceIn(dist.minVal - dist.stdDev, dist.maxVal + dist.stdDev)
+                    val sample = dpMean + (dpStdDev * sampleStandardNormal())
+                    val boundedVal = sample.coerceIn(lowerBound, upperBound)
 
                     val formatted: Any = if (category == DataTypeCategory.INTEGER) {
-                        noisyVal.roundToLong()
+                        boundedVal.roundToLong()
                     } else {
-                        String.format("%.4f", noisyVal).toDoubleOrNull() ?: noisyVal
+                        String.format(Locale.ROOT, "%.4f", boundedVal).toDoubleOrNull() ?: boundedVal
                     }
                     values.add(formatted)
                 }
@@ -99,13 +104,19 @@ object SyntheticDataEngine {
                     )
                 )
             } else {
-                // Categorical distribution sampling
+                // Differentially private categorical distribution synthesis
                 val values = ArrayList<Any?>(n)
                 val freqs = dist.categoricalFrequencies.entries.toList()
                 if (freqs.isNotEmpty()) {
+                    val dpWeights = perturbCategoricalDistribution(
+                        freqs = freqs,
+                        sourceRowCount = sourceRows,
+                        mechanism = config.mechanism,
+                        epsilon = epsPerCol,
+                        delta = deltaPerCol
+                    )
                     for (i in 0 until n) {
-                        val sample = sampleCategorical(freqs, config.epsilon)
-                        values.add(sample)
+                        values.add(sampleFromWeights(dpWeights))
                     }
                 } else {
                     for (i in 0 until n) values.add("Item_$i")
@@ -155,14 +166,65 @@ object SyntheticDataEngine {
         return sampleStandardNormal() * sigma
     }
 
-    private fun sampleCategorical(freqs: List<Map.Entry<String, Double>>, epsilon: Double): String {
-        // Exponential mechanism selection
-        var r = random.nextDouble()
-        var cumulative = 0.0
-        for (entry in freqs) {
-            cumulative += entry.value
-            if (r <= cumulative) return entry.key
+    private fun sampleMechanismNoise(
+        mechanism: PrivacyMechanism,
+        sensitivity: Double,
+        epsilon: Double,
+        delta: Double
+    ): Double {
+        val safeEps = epsilon.coerceAtLeast(0.01)
+        return when (mechanism) {
+            PrivacyMechanism.LAPLACE -> sampleLaplace(sensitivity / safeEps)
+            PrivacyMechanism.GAUSSIAN -> {
+                val sigma = sqrt(2.0 * ln(1.25 / delta.coerceAtLeast(1e-9))) * (sensitivity / safeEps)
+                sampleGaussian(sigma)
+            }
+            PrivacyMechanism.EXPONENTIAL -> sampleLaplace((2.0 * sensitivity) / safeEps)
         }
-        return freqs.last().key
+    }
+
+    private fun perturbCategoricalDistribution(
+        freqs: List<Map.Entry<String, Double>>,
+        sourceRowCount: Int,
+        mechanism: PrivacyMechanism,
+        epsilon: Double,
+        delta: Double
+    ): List<Pair<String, Double>> {
+        val safeEps = epsilon.coerceAtLeast(0.01)
+        if (mechanism == PrivacyMechanism.EXPONENTIAL) {
+            // Exponential mechanism utility scores scaled by bounded sensitivity = 1 / N
+            val maxUtility = freqs.maxOf { it.value }
+            val exponentScale = (safeEps * sourceRowCount.toDouble()) / 2.0
+            val expWeights = freqs.map { entry ->
+                val exponent = ((entry.value - maxUtility) * exponentScale).coerceIn(-50.0, 0.0)
+                entry.key to exp(exponent)
+            }
+            val total = expWeights.sumOf { it.second }
+            if (total > 0.0) return expWeights.map { it.first to (it.second / total) }
+        }
+
+        // Laplace / Gaussian noisy histogram counts (count sensitivity = 2 under record replacement)
+        val noisyCounts = freqs.map { entry ->
+            val rawCount = entry.value * sourceRowCount.toDouble()
+            val noise = sampleMechanismNoise(mechanism, sensitivity = 2.0, epsilon = safeEps, delta = delta)
+            entry.key to (rawCount + noise).coerceAtLeast(0.0)
+        }
+        val totalNoisy = noisyCounts.sumOf { it.second }
+        return if (totalNoisy > 0.0) {
+            noisyCounts.map { it.first to (it.second / totalNoisy) }
+        } else {
+            val uniform = 1.0 / freqs.size.coerceAtLeast(1)
+            freqs.map { it.key to uniform }
+        }
+    }
+
+    private fun sampleFromWeights(weights: List<Pair<String, Double>>): String {
+        val r = random.nextDouble()
+        var cumulative = 0.0
+        for ((key, weight) in weights) {
+            cumulative += weight
+            if (r <= cumulative) return key
+        }
+        return weights.last().first
     }
 }

@@ -22,11 +22,11 @@ object DefaultSamplesInitializer {
 
     fun locateSamplesDirectory(): File? {
         val home = PathManager.getHomePath()
-        val candidates = listOf(
+        val candidates = listOfNotNull(
             File(home, "samples"),
             File(home, "../samples"),
             File(System.getProperty("user.dir") ?: "", "samples"),
-            File("D:/Projects/Jörmungandr/samples")
+            System.getenv("JORMUNGANDR_SAMPLES_DIR")?.let { File(it) }
         )
         return candidates.firstOrNull { it.exists() && it.isDirectory }
     }

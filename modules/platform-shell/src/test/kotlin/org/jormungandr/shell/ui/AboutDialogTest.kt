@@ -9,10 +9,7 @@ class AboutDialogTest {
 
     @Test
     fun `test license resource exists and contains required attributions`() {
-        val stream = AboutDialog::class.java.getResourceAsStream("/LICENSE")
-        assertNotNull(stream, "/LICENSE resource must exist in platform-shell classpath")
-
-        val content = stream!!.bufferedReader().readText()
+        val content = AboutDialog.loadLicenseFromClasspath()
         assertTrue(content.contains("Apache License"), "Must contain Apache License heading")
         assertTrue(content.contains("Version 2.0"), "Must be Apache License 2.0")
         assertTrue(content.contains("indoctrinatedrecluse"), "Must credit author indoctrinatedrecluse")

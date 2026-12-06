@@ -22,7 +22,7 @@ class ExplainPlanEngineTest {
         duckId = UUID.randomUUID().toString()
 
         val sqliteConfig = ConnectionConfig(sqliteId, "SQLite Test", DatabaseDialect.SQLITE, databaseName = ":memory:")
-        sqliteConn = DatabaseConnectionManager.connect(sqliteConfig)
+        sqliteConn = checkNotNull(DatabaseConnectionManager.connect(sqliteConfig))
         sqliteConn.createStatement().use { st ->
             st.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, email TEXT);")
             st.execute("CREATE TABLE orders (order_id INTEGER PRIMARY KEY, customer_id INTEGER, amount REAL, FOREIGN KEY(customer_id) REFERENCES customers(id));")
@@ -31,7 +31,7 @@ class ExplainPlanEngineTest {
         }
 
         val duckConfig = ConnectionConfig(duckId, "DuckDB Test", DatabaseDialect.DUCKDB, databaseName = ":memory:")
-        duckConn = DatabaseConnectionManager.connect(duckConfig)
+        duckConn = checkNotNull(DatabaseConnectionManager.connect(duckConfig))
         duckConn.createStatement().use { st ->
             st.execute("CREATE TABLE metrics (name VARCHAR, val DOUBLE);")
             st.execute("INSERT INTO metrics VALUES ('cpu', 45.5), ('ram', 68.2);")

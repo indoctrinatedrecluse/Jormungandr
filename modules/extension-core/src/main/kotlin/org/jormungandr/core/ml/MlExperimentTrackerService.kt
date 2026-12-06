@@ -28,10 +28,104 @@ object MlExperimentTrackerService {
 
     private val experiments = ConcurrentHashMap<String, MlExperiment>()
     private val runs = ConcurrentHashMap<String, MlRun>()
+    private val checkpoints = CopyOnWriteArrayList<Array<String>>()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
+    private val gson = com.google.gson.GsonBuilder().setPrettyPrinting().create()
 
     init {
-        seedSampleExperiments()
+        loadFromDisk()
+        syncFromNdjsonBridge()
+        if (experiments.isEmpty()) {
+            seedSampleExperiments()
+        }
+    }
+
+    private fun trackerDir(): java.io.File {
+        return java.io.File(System.getProperty("user.home"), ".jormungandr").apply { mkdirs() }
+    }
+
+    private fun storeFile(): java.io.File = java.io.File(trackerDir(), "ml_experiments.json")
+    private fun bridgeNdjsonFile(): java.io.File = java.io.File(trackerDir(), "ml_runs.ndjson")
+
+    fun getRegisteredCheckpoints(): List<Array<String>> = checkpoints.toList()
+
+    fun registerCheckpoint(name: String, format: String, sizeLabel: String, runId: String, inputSig: String, outputSig: String) {
+        checkpoints.add(arrayOf(name, format, sizeLabel, runId, inputSig, outputSig))
+        saveToDisk()
+        notifyChanged()
+    }
+
+    fun syncFromNdjsonBridge() {
+        val file = bridgeNdjsonFile()
+        if (!file.exists()) return
+        runCatching {
+            file.forEachLine(Charsets.UTF_8) { line ->
+                if (line.isBlank()) return@forEachLine
+                val obj = com.google.gson.JsonParser.parseString(line).asJsonObject
+                val event = obj.get("event")?.asString ?: return@forEachLine
+                val expName = obj.get("experiment")?.asString ?: "Python Live Experiment"
+                val exp = experiments.values.find { it.name == expName } ?: MlExperiment(
+                    experimentId = obj.get("experiment_id")?.asString ?: UUID.randomUUID().toString().take(8),
+                    name = expName,
+                    description = "Ingested from JormungandrTracker Python SDK"
+                ).also { experiments[it.experimentId] = it }
+                val runId = obj.get("run_id")?.asString ?: return@forEachLine
+                val run = runs.computeIfAbsent(runId) {
+                    MlRun(
+                        runId = runId,
+                        experimentId = exp.experimentId,
+                        runName = obj.get("run_name")?.asString ?: "run-$runId"
+                    )
+                }
+                when (event) {
+                    "param" -> obj.get("key")?.asString?.let { k ->
+                        run.parameters[k] = obj.get("value")?.asString ?: ""
+                    }
+                    "metric" -> {
+                        val k = obj.get("key")?.asString ?: return@forEachLine
+                        val v = obj.get("value")?.asDouble ?: return@forEachLine
+                        val step = obj.get("step")?.asInt ?: 0
+                        val list = run.metrics.computeIfAbsent(k) { mutableListOf() }
+                        if (list.none { it.step == step && it.value == v }) list.add(MetricStep(step, v))
+                    }
+                    "end" -> {
+                        run.status = RunStatus.COMPLETED
+                        run.endTime = obj.get("timestamp")?.asLong ?: System.currentTimeMillis()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun saveToDisk() {
+        runCatching {
+            val payload = mapOf(
+                "experiments" to experiments.values.toList(),
+                "runs" to runs.values.toList(),
+                "checkpoints" to checkpoints.toList()
+            )
+            storeFile().writeText(gson.toJson(payload), Charsets.UTF_8)
+        }
+    }
+
+    private fun loadFromDisk() {
+        val file = storeFile()
+        if (!file.exists()) return
+        runCatching {
+            val root = com.google.gson.JsonParser.parseString(file.readText(Charsets.UTF_8)).asJsonObject
+            root.getAsJsonArray("experiments")?.forEach { elem ->
+                val exp = gson.fromJson(elem, MlExperiment::class.java)
+                experiments[exp.experimentId] = exp
+            }
+            root.getAsJsonArray("runs")?.forEach { elem ->
+                val run = gson.fromJson(elem, MlRun::class.java)
+                runs[run.runId] = run
+            }
+            root.getAsJsonArray("checkpoints")?.forEach { elem ->
+                val arr = elem.asJsonArray.map { it.asString }.toTypedArray()
+                if (arr.size >= 6) checkpoints.add(arr)
+            }
+        }
     }
 
     fun addChangeListener(listener: () -> Unit) {
@@ -53,6 +147,7 @@ object MlExperimentTrackerService {
             description = description
         )
         experiments[exp.experimentId] = exp
+        saveToDisk()
         notifyChanged()
         return exp
     }
@@ -75,6 +170,7 @@ object MlExperimentTrackerService {
         )
         parameters.forEach { (k, v) -> run.parameters[k] = v.toString() }
         runs[id] = run
+        saveToDisk()
         notifyChanged()
         return run
     }
@@ -108,6 +204,7 @@ object MlExperimentTrackerService {
         runs[runId]?.let {
             it.status = status
             it.endTime = System.currentTimeMillis()
+            saveToDisk()
             notifyChanged()
         }
     }
@@ -205,29 +302,50 @@ object MlExperimentTrackerService {
      * to log parameters and metrics directly into Jörmungandr.
      */
     fun getPythonLoggerSnippet(experimentName: String = "My Experiment"): String {
+        val safeName = org.jormungandr.core.util.SecurityEscaper.escapePythonString(experimentName)
         return """
 # ==========================================
 # 🧪 Jörmungandr In-IDE ML Experiment Logger
 # ==========================================
 
-import time
+import json, os, time, uuid
 
 class JormungandrTracker:
-    def __init__(self, experiment_name="$experimentName"):
+    def __init__(self, experiment_name="$safeName", run_name=None):
         self.experiment_name = experiment_name
+        self.run_id = uuid.uuid4().hex[:8]
+        self.run_name = run_name or f"run-{self.run_id}"
         self.params = {}
         self.metrics = {}
-        print(f"🚀 Started tracking experiment: {experiment_name}")
+        self._bridge_path = os.path.join(os.path.expanduser("~"), ".jormungandr", "ml_runs.ndjson")
+        os.makedirs(os.path.dirname(self._bridge_path), exist_ok=True)
+        self._emit("start", run_name=self.run_name)
+        print(f"🚀 Started tracking experiment '{experiment_name}' (run_id={self.run_id})")
+
+    def _emit(self, event, **fields):
+        record = {
+            "event": event,
+            "experiment": self.experiment_name,
+            "run_id": self.run_id,
+            "run_name": self.run_name,
+            "timestamp": int(time.time() * 1000),
+            **fields,
+        }
+        with open(self._bridge_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
 
     def log_param(self, key, value):
         self.params[key] = value
+        self._emit("param", key=str(key), value=str(value))
         print(f"  [PARAM] {key} = {value}")
 
     def log_metric(self, key, value, step=0):
-        if key not in self.metrics:
-            self.metrics[key] = []
-        self.metrics[key].append((step, value))
+        self.metrics.setdefault(key, []).append((step, value))
+        self._emit("metric", key=str(key), value=float(value), step=int(step))
         print(f"  [METRIC] {key} = {value:.4f} (step {step})")
+
+    def finish(self):
+        self._emit("end")
 
 tracker = JormungandrTracker()
 
@@ -238,6 +356,7 @@ tracker.log_param("learning_rate", 0.01)
 for epoch in range(1, 11):
     loss = 0.5 / epoch
     tracker.log_metric("loss", loss, step=epoch)
+tracker.finish()
 """.trimIndent()
     }
 }

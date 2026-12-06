@@ -84,7 +84,7 @@ class GeoMapCanvas : JComponent() {
                     centerLon -= dx / zoomScale
                     centerLat += dy / zoomScale
                     centerLat = centerLat.coerceIn(-85.0, 85.0)
-                    centerLon = ((centerLon + 180.0) % 360.0) - 180.0
+                    centerLon = ((((centerLon + 180.0) % 360.0) + 360.0) % 360.0) - 180.0
                     dragStartPoint = e.point
                     repaint()
                 } else if (bboxStartCoord != null) {
@@ -104,8 +104,10 @@ class GeoMapCanvas : JComponent() {
                 if (feat != hoveredFeature) {
                     hoveredFeature = feat
                     toolTipText = if (feat != null) {
-                        "<b>${feat.name}</b> (${feat.geometryType})<br/>" +
-                                feat.properties.entries.joinToString("<br/>") { "${it.key}: ${it.value}" }
+                        val esc = org.jormungandr.core.util.SecurityEscaper::escapeHtml
+                        "<html><b>${esc(feat.name)}</b> (${feat.geometryType})<br/>" +
+                            feat.properties.entries.joinToString("<br/>") { "${esc(it.key)}: ${esc(it.value.toString())}" } +
+                            "</html>"
                     } else null
                     repaint()
                 }

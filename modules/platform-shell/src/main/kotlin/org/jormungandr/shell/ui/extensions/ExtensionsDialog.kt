@@ -285,7 +285,8 @@ class ExtensionsDialog(private val currentProject: Project? = null) : DialogWrap
         content.add(Box.createVerticalStrut(12))
 
         // Description
-        val descLabel = JLabel("<html><div style='width: 380px;'>${m.description}</div></html>").apply {
+        val safeDesc = org.jormungandr.core.util.SecurityEscaper.escapeHtml(m.description)
+        val descLabel = JLabel("<html><div style='width: 380px;'>$safeDesc</div></html>").apply {
             alignmentX = Component.LEFT_ALIGNMENT
             foreground = Color(7, 54, 66)
         }

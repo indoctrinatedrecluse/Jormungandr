@@ -146,23 +146,43 @@ class AudioWaveformCanvas : JComponent() {
         g2.color = Color(12, 14, 18)
         g2.fillRect(0, yOffset, w, h)
 
+        val ch = data.leftChannel
         val bins = 16
         val binHeight = h / bins.toDouble()
+        val windowSize = 32
+        val totalSamples = ch.size.coerceAtLeast(1)
 
-        for (x in 0 until w step 2) {
-            val normX = x.toDouble() / w
+        // Compute windowed DFT magnitude across actual audio signal samples
+        val cols = maxOf(1, w / 4)
+        for (cIdx in 0 until cols) {
+            val x = cIdx * 4
+            val center = ((cIdx.toDouble() / cols) * totalSamples).toInt().coerceIn(0, totalSamples - 1)
             for (b in 0 until bins) {
-                val freqFactor = (b + 1) / bins.toDouble()
-                val intensity = (sin(normX * 18.0 + b * 0.7) * 0.5 + 0.5) * (1.0 - freqFactor * 0.4)
-                val c = getHeatmapColor(intensity.coerceIn(0.0, 1.0))
-                g2.color = c
-                g2.fill(Rectangle2D.Double(x.toDouble(), yOffset + (bins - 1 - b) * binHeight, 2.0, binHeight))
+                var re = 0.0
+                var im = 0.0
+                val k = b + 1
+                var nCount = 0
+                for (n in 0 until windowSize) {
+                    val sIdx = (center + n - windowSize / 2).coerceIn(0, totalSamples - 1)
+                    // Hann window * sample
+                    val hann = 0.5 * (1.0 - cos(2.0 * Math.PI * n / (windowSize - 1)))
+                    val s = ch[sIdx].toDouble() * hann
+                    val angle = -2.0 * Math.PI * k * n / windowSize
+                    re += s * cos(angle)
+                    im += s * sin(angle)
+                    nCount++
+                }
+                val mag = if (nCount > 0) sqrt(re * re + im * im) / (windowSize * 0.25) else 0.0
+                val dbScaled = (ln(1.0 + mag * 9.0) / ln(10.0)).coerceIn(0.0, 1.0)
+                g2.color = getHeatmapColor(dbScaled)
+                g2.fill(Rectangle2D.Double(x.toDouble(), yOffset + (bins - 1 - b) * binHeight, 4.0, binHeight))
             }
         }
 
-        g2.color = Color(80, 90, 105)
+        val maxKhz = (data.sampleRate / 2000.0).coerceAtLeast(1.0)
+        g2.color = Color(140, 150, 165)
         g2.font = Font("Segoe UI", Font.PLAIN, 9)
-        g2.drawString("Spectrogram (0 - 22kHz)", 4, yOffset + 12)
+        g2.drawString("DFT Spectrogram (0 - ${"%.1f".format(maxKhz)} kHz)", 4, yOffset + 12)
     }
 
     private fun drawTranscript(g2: Graphics2D, data: AudioWaveformData, w: Int, yOffset: Int, h: Int) {

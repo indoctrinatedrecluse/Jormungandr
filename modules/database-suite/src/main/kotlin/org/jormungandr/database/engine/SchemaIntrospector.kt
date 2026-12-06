@@ -14,17 +14,20 @@ object SchemaIntrospector {
         val meta = connection.metaData
         val tables = mutableListOf<TableMetadata>()
 
-        // Discover Tables and Views
-        meta.getTables(null, null, "%", arrayOf("TABLE", "VIEW", "SYSTEM TABLE")).use { rs ->
+        // Discover Tables and Views (handles both schema-based DBs and MySQL catalog-based DBs)
+        val currentCatalog = runCatching { connection.catalog }.getOrNull()?.takeIf { it.isNotBlank() }
+        meta.getTables(currentCatalog, null, "%", arrayOf("TABLE", "VIEW", "SYSTEM TABLE")).use { rs ->
             while (rs.next()) {
                 val tableName = rs.getString("TABLE_NAME") ?: continue
-                val schemaName = rs.getString("TABLE_SCHEM") ?: "main"
+                val tableCat = rs.getString("TABLE_CAT")?.takeIf { it.isNotBlank() }
+                val rawSchema = rs.getString("TABLE_SCHEM")?.takeIf { it.isNotBlank() }
+                val schemaName = rawSchema ?: tableCat ?: "main"
                 val tableType = rs.getString("TABLE_TYPE") ?: "TABLE"
 
                 // Fetch primary keys for this table
                 val pkColumns = mutableSetOf<String>()
                 runCatching {
-                    meta.getPrimaryKeys(null, schemaName, tableName).use { pkRs ->
+                    meta.getPrimaryKeys(tableCat, rawSchema, tableName).use { pkRs ->
                         while (pkRs.next()) {
                             pkRs.getString("COLUMN_NAME")?.let { pkColumns.add(it) }
                         }
@@ -33,7 +36,7 @@ object SchemaIntrospector {
 
                 // Fetch columns
                 val columns = mutableListOf<TableColumnMetadata>()
-                meta.getColumns(null, schemaName, tableName, "%").use { colRs ->
+                meta.getColumns(tableCat, rawSchema, tableName, "%").use { colRs ->
                     while (colRs.next()) {
                         val colName = colRs.getString("COLUMN_NAME") ?: continue
                         val dataType = colRs.getInt("DATA_TYPE")
@@ -58,7 +61,7 @@ object SchemaIntrospector {
                 // Fetch foreign keys for this table
                 val foreignKeys = mutableListOf<ForeignKeyMetadata>()
                 runCatching {
-                    meta.getImportedKeys(null, schemaName, tableName).use { fkRs ->
+                    meta.getImportedKeys(tableCat, rawSchema, tableName).use { fkRs ->
                         while (fkRs.next()) {
                             val fkColumn = fkRs.getString("FKCOLUMN_NAME") ?: continue
                             val pkTable = fkRs.getString("PKTABLE_NAME") ?: continue

@@ -1,12 +1,16 @@
 package org.jormungandr.shell.copilot.local
 
+import com.google.gson.Gson
+import com.google.gson.JsonObject
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.Logger
+import org.jormungandr.shell.offline.OfflineModeService
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URI
 import java.nio.charset.StandardCharsets
 
@@ -41,24 +45,64 @@ data class ModelPullProgress(
 class OllamaService {
 
     private val logger = Logger.getInstance(OllamaService::class.java)
+    private val gson = Gson()
 
     @Volatile
-    var endpointUrl: String = "http://localhost:11434"
+    var endpointUrl: String = loadPersistedEndpoint()
+        set(value) {
+            val trimmed = value.trim().trimEnd('/')
+            val uri = URI.create(trimmed)
+            val scheme = uri.scheme?.lowercase()
+            val host = uri.host?.lowercase() ?: ""
+            require(scheme == "http" || scheme == "https") {
+                "Unsupported Ollama URL scheme: $scheme"
+            }
+            require(host.isNotBlank()) { "Ollama endpoint URL must include a host" }
+            val isLoopback = runCatching { InetAddress.getByName(host).isLoopbackAddress }.getOrDefault(false)
+            require(scheme == "https" || isLoopback) {
+                "Remote Ollama endpoints must use HTTPS (HTTP allowed only for loopback): $trimmed"
+            }
+            field = trimmed
+            runCatching {
+                ApplicationManager.getApplication()?.let {
+                    com.intellij.ide.util.PropertiesComponent.getInstance().setValue("jormungandr.ollama.endpointUrl", trimmed)
+                }
+            }
+        }
+
+    private fun loadPersistedEndpoint(): String {
+        return runCatching {
+            if (ApplicationManager.getApplication() != null) {
+                com.intellij.ide.util.PropertiesComponent.getInstance().getValue("jormungandr.ollama.endpointUrl", "http://localhost:11434")
+            } else null
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "http://localhost:11434"
+    }
+
+    private fun isEndpointAllowedUnderOfflineMode(): Boolean {
+        if (!OfflineModeService.getInstance().isOfflineModeEnabled) return true
+        val host = runCatching { URI.create(endpointUrl).host }.getOrNull() ?: return false
+        return runCatching { InetAddress.getByName(host).isLoopbackAddress }.getOrDefault(false)
+    }
 
     /**
      * Check if local Ollama daemon is active and responsive.
      */
     fun isServerReachable(): Boolean {
+        if (!isEndpointAllowedUnderOfflineMode()) return false
+        var conn: HttpURLConnection? = null
         return try {
             val url = URI("$endpointUrl/api/tags").toURL()
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
+                instanceFollowRedirects = false
                 connectTimeout = 800
                 readTimeout = 800
             }
             conn.responseCode == 200
         } catch (_: Exception) {
             false
+        } finally {
+            conn?.disconnect()
         }
     }
 
@@ -68,25 +112,37 @@ class OllamaService {
     fun listLocalModels(): List<LocalLlmModelInfo> {
         val models = mutableListOf<LocalLlmModelInfo>()
         if (isServerReachable()) {
+            var conn: HttpURLConnection? = null
             try {
                 val url = URI("$endpointUrl/api/tags").toURL()
-                val conn = (url.openConnection() as HttpURLConnection).apply {
+                conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
-                    connectTimeout = 1200
-                    readTimeout = 1200
+                    instanceFollowRedirects = false
+                    connectTimeout = 1500
+                    readTimeout = 2500
                 }
                 if (conn.responseCode == 200) {
-                    val body = conn.inputStream.bufferedReader().use { it.readText() }
-                    // Simple parsing of "name":"..." from JSON
-                    val nameRegex = Regex("\"name\"\\s*:\\s*\"([^\"]+)\"")
-                    nameRegex.findAll(body).forEach { match ->
-                        val mName = match.groupValues[1]
-                        val family = if (mName.contains("code") || mName.contains("deepseek")) "Code Specialist" else "General LLM"
-                        models.add(LocalLlmModelInfo(mName, 4.2, family, "7B"))
+                    val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                    val root = com.google.gson.JsonParser.parseString(body).asJsonObject
+                    val arr = root.getAsJsonArray("models")
+                    if (arr != null) {
+                        for (elem in arr) {
+                            val obj = elem.asJsonObject
+                            val mName = obj.get("name")?.asString ?: continue
+                            val sizeBytes = obj.get("size")?.asLong ?: 0L
+                            val sizeGb = if (sizeBytes > 0L) sizeBytes / (1024.0 * 1024.0 * 1024.0) else 0.0
+                            val details = obj.getAsJsonObject("details")
+                            val family = details?.get("family")?.asString?.takeIf { it.isNotBlank() }
+                                ?: if (mName.contains("code") || mName.contains("deepseek")) "Code Specialist" else "General LLM"
+                            val paramSize = details?.get("parameter_size")?.asString?.takeIf { it.isNotBlank() } ?: "Unknown"
+                            models.add(LocalLlmModelInfo(mName, sizeGb, family, paramSize))
+                        }
                     }
                 }
             } catch (e: Exception) {
                 logger.debug("Failed parsing Ollama models", e)
+            } finally {
+                conn?.disconnect()
             }
         }
 
@@ -116,10 +172,12 @@ class OllamaService {
         val startTime = System.currentTimeMillis()
 
         if (isServerReachable() && model != "jormungandr-offline-heuristic") {
+            var conn: HttpURLConnection? = null
             try {
                 val url = URI("$endpointUrl/api/generate").toURL()
-                val conn = (url.openConnection() as HttpURLConnection).apply {
+                conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
+                    instanceFollowRedirects = false
                     setRequestProperty("Content-Type", "application/json")
                     doOutput = true
                     connectTimeout = 3000
@@ -133,9 +191,10 @@ class OllamaService {
                     val responseSb = StringBuilder()
                     BufferedReader(InputStreamReader(conn.inputStream, StandardCharsets.UTF_8)).useLines { lines ->
                         lines.forEach { line ->
-                            val rMatch = Regex("\"response\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"").find(line)
-                            if (rMatch != null) {
-                                responseSb.append(unescapeJson(rMatch.groupValues[1]))
+                            if (line.isBlank()) return@forEach
+                            runCatching {
+                                val obj = gson.fromJson(line, JsonObject::class.java)
+                                obj?.get("response")?.asString?.let { responseSb.append(it) }
                             }
                         }
                     }
@@ -147,6 +206,8 @@ class OllamaService {
                 }
             } catch (e: Exception) {
                 logger.warn("Ollama generation failed, falling back to local heuristic", e)
+            } finally {
+                conn?.disconnect()
             }
         }
 
@@ -249,23 +310,16 @@ class OllamaService {
     }
 
     private fun buildJsonPayload(model: String, prompt: String, system: String, temp: Double): String {
-        return """{
-            "model": "$model",
-            "prompt": "${escapeJson(prompt)}",
-            "system": "${escapeJson(system)}",
-            "stream": false,
-            "options": {
-                "temperature": $temp
-            }
-        }""".replace("\n", " ").trim()
-    }
-
-    private fun escapeJson(s: String): String {
-        return s.replace("\\", "\\\\")
-            .replace("\"", "\\\"")
-            .replace("\n", "\\n")
-            .replace("\r", "\\r")
-            .replace("\t", "\\t")
+        val obj = JsonObject().apply {
+            addProperty("model", model)
+            addProperty("prompt", prompt)
+            addProperty("system", system)
+            addProperty("stream", false)
+            add("options", JsonObject().apply {
+                addProperty("temperature", temp)
+            })
+        }
+        return gson.toJson(obj)
     }
 
     private fun unescapeJson(s: String): String {
@@ -277,22 +331,36 @@ class OllamaService {
     }
 
     fun pullModel(modelName: String, onProgress: (ModelPullProgress) -> Unit) {
+        if (OfflineModeService.getInstance().isOfflineModeEnabled) {
+            onProgress(ModelPullProgress(status = "Blocked", error = "Cannot pull models while Offline / Air-Gapped mode is enabled.", isDone = true))
+            return
+        }
+        val trimmedModel = modelName.trim()
+        if (!Regex("^[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+)?(?::[a-zA-Z0-9._-]+)?$").matches(trimmedModel)) {
+            onProgress(ModelPullProgress(status = "Error", error = "Invalid Ollama model tag: $modelName", isDone = true))
+            return
+        }
         if (!isServerReachable()) {
             onProgress(ModelPullProgress(status = "Error", error = "Local Ollama daemon not reachable at $endpointUrl", isDone = true))
             return
         }
 
+        var conn: HttpURLConnection? = null
         try {
             val url = URI("$endpointUrl/api/pull").toURL()
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
+                instanceFollowRedirects = false
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
                 connectTimeout = 5000
-                readTimeout = 600000 // 10 minutes for download
+                readTimeout = 600000
             }
 
-            val payload = "{\"name\":\"$modelName\",\"stream\":true}"
+            val payload = gson.toJson(JsonObject().apply {
+                addProperty("name", trimmedModel)
+                addProperty("stream", true)
+            })
             OutputStreamWriter(conn.outputStream, StandardCharsets.UTF_8).use { it.write(payload) }
 
             if (conn.responseCode != 200) {
@@ -328,6 +396,8 @@ class OllamaService {
             onProgress(ModelPullProgress(status = "success", percent = 100.0, isDone = true))
         } catch (e: Exception) {
             onProgress(ModelPullProgress(status = "Error", error = e.message ?: "Download failed", isDone = true))
+        } finally {
+            conn?.disconnect()
         }
     }
 

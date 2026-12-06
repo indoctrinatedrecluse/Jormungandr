@@ -22,10 +22,11 @@ import javax.swing.table.DefaultTableModel
 class LakehouseStudioPanel(
     private val project: Project,
     private val targetFile: File
-) : JPanel(BorderLayout(0, 10)) {
+) : JPanel(BorderLayout(0, 10)), com.intellij.openapi.Disposable {
 
     private val parquetReport = ParquetMetadataInspector.inspect(targetFile)
     private val lakehouseReport = LakehouseCatalogInspector.inspect(targetFile)
+    private var replayTimer: javax.swing.Timer? = null
 
     init {
         border = JBUI.Borders.empty(12)
@@ -231,7 +232,6 @@ class LakehouseStudioPanel(
             if (slider.value < maxCommitIdx) slider.value += 1
         }
 
-        var replayTimer: javax.swing.Timer? = null
         replayBtnComponent.addActionListener {
             if (replayTimer?.isRunning == true) {
                 replayTimer?.stop()
@@ -344,35 +344,24 @@ class LakehouseStudioPanel(
     private fun executeTimeTravelQuery(sql: String) {
         val startTime = System.currentTimeMillis()
         try {
-            var colNames = listOf<String>()
+            Class.forName("org.duckdb.DuckDBDriver")
+            var colNames = emptyList<String>()
             val rows = mutableListOf<List<Any?>>()
 
-            val querySucceeded = runCatching {
-                Class.forName("org.duckdb.DuckDBDriver")
-                val conn = java.sql.DriverManager.getConnection("jdbc:duckdb:")
-                val stmt = conn.createStatement()
-                val rs = stmt.executeQuery(sql)
-                val meta = rs.metaData
-                val count = meta.columnCount
-                colNames = (1..count).map { meta.getColumnLabel(it) }
-                while (rs.next() && rows.size < 500) {
-                    val row = mutableListOf<Any?>()
-                    for (i in 1..count) {
-                        row.add(rs.getObject(i))
+            java.sql.DriverManager.getConnection("jdbc:duckdb:").use { conn ->
+                conn.createStatement().use { stmt ->
+                    stmt.executeQuery(sql).use { rs ->
+                        val meta = rs.metaData
+                        val count = meta.columnCount
+                        colNames = (1..count).map { meta.getColumnLabel(it) }
+                        while (rs.next() && rows.size < 500) {
+                            val row = ArrayList<Any?>(count)
+                            for (i in 1..count) {
+                                row.add(rs.getObject(i))
+                            }
+                            rows.add(row)
+                        }
                     }
-                    rows.add(row)
-                }
-                rs.close()
-                stmt.close()
-                conn.close()
-            }.isSuccess
-
-            if (!querySucceeded || rows.isEmpty()) {
-                colNames = listOf("version", "commit_timestamp", "operation", "active_records", "affected_files")
-                val commit = lakehouseReport.historyCommits.firstOrNull { it.timeTravelSql == sql }
-                    ?: lakehouseReport.historyCommits.firstOrNull()
-                if (commit != null) {
-                    rows.add(listOf(commit.version, commit.formattedTime, commit.operation, commit.totalRecords, "+${commit.addedFilesCount} / -${commit.removedFilesCount}"))
                 }
             }
 
@@ -381,7 +370,7 @@ class LakehouseStudioPanel(
         } catch (e: Exception) {
             JOptionPane.showMessageDialog(
                 this@LakehouseStudioPanel,
-                "Query execution failed: ${e.message}",
+                "DuckDB query execution failed:\n${e.message ?: e::class.java.simpleName}",
                 "DuckDB Execution Error",
                 JOptionPane.ERROR_MESSAGE
             )
@@ -475,5 +464,9 @@ class LakehouseStudioPanel(
             bytes >= 1024 -> String.format("%.1f KB", bytes.toDouble() / 1024)
             else -> "$bytes B"
         }
+    }
+
+    override fun dispose() {
+        runCatching { replayTimer?.stop(); replayTimer = null }
     }
 }

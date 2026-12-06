@@ -115,29 +115,10 @@ class LazyExecutionPlanVisualizerPanel(
         val copyCodeBtn = JButton("🐍 Copy Polars Code").apply {
             isFocusable = false
             addActionListener {
-                val code = """
-import polars as pl
-
-# Construct lazy execution graph
-q = (
-    pl.scan_parquet("data/transactions.parquet")
-    .filter(pl.col("status") == "COMPLETED")
-    .group_by(["user_id", "country"])
-    .agg([
-        pl.col("total_spend").sum(),
-        pl.col("orders").count()
-    ])
-)
-
-# Inspect the query plan
-print(q.explain(optimized=True))
-
-# Collect results
-df = q.collect()
-print(df.head())
-""".trimIndent()
+                val root = parseTreeFromLines(planInputArea.text.trim().lines().filter { it.isNotBlank() })
+                val code = buildDynamicPolarsSnippet(root)
                 Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(code), null)
-                JOptionPane.showMessageDialog(this@LazyExecutionPlanVisualizerPanel, "Copied Polars explain() snippet to clipboard!", "Polars Plan", JOptionPane.INFORMATION_MESSAGE)
+                JOptionPane.showMessageDialog(this@LazyExecutionPlanVisualizerPanel, "Copied generated Polars explain() snippet to clipboard!", "Polars Plan", JOptionPane.INFORMATION_MESSAGE)
             }
         }
         leftTools.add(copyCodeBtn)
@@ -234,6 +215,58 @@ print(df.head())
             }
         }
         return nodes.firstOrNull()?.second
+    }
+
+    private fun buildDynamicPolarsSnippet(root: PlanNode?): String {
+        if (root == null) {
+            return "import polars as pl\n# Paste a lazy execution plan to generate Polars code."
+        }
+        val flat = mutableListOf<PlanNode>()
+        fun collectPostOrder(n: PlanNode) {
+            n.children.forEach { collectPostOrder(it) }
+            flat.add(n)
+        }
+        collectPostOrder(root)
+
+        val scanNode = flat.firstOrNull { it.type == PlanOpType.SCAN }
+        val fileMatch = scanNode?.details?.let { Regex("""['"]([^'"]+\.(?:parquet|csv|ipc|arrow))['"]""").find(it)?.groupValues?.get(1) }
+            ?: "data/dataset.parquet"
+        val scanCall = when {
+            fileMatch.endsWith(".csv", true) -> """pl.scan_csv("$fileMatch")"""
+            fileMatch.endsWith(".ipc", true) || fileMatch.endsWith(".arrow", true) -> """pl.scan_ipc("$fileMatch")"""
+            else -> """pl.scan_parquet("$fileMatch")"""
+        }
+
+        val steps = mutableListOf<String>()
+        steps.add("    $scanCall")
+        for (node in flat) {
+            when (node.type) {
+                PlanOpType.FILTER -> steps.add("""    # ${node.details} -> filter predicate""")
+                PlanOpType.PROJECT -> {
+                    val cols = Regex("""\[([^\]]+)]""").find(node.details)?.groupValues?.get(1)
+                    if (!cols.isNullOrBlank() && !cols.startsWith("*")) {
+                        val colList = cols.split(",").map { "\"${it.trim().trim('"', '\'')}\"" }
+                        steps.add("    .select([${colList.joinToString(", ")}])")
+                    }
+                }
+                PlanOpType.AGGREGATE -> steps.add("""    # Aggregate: ${node.details}""")
+                PlanOpType.JOIN -> steps.add("""    # Join: ${node.details}""")
+                PlanOpType.SORT -> steps.add("""    # Sort: ${node.details}""")
+                else -> {}
+            }
+        }
+        return buildString {
+            appendLine("import polars as pl")
+            appendLine()
+            appendLine("# Dynamically reconstructed from active execution plan")
+            appendLine("q = (")
+            steps.forEach { appendLine(it) }
+            appendLine(")")
+            appendLine()
+            appendLine("print(q.explain(optimized=True))")
+            appendLine("df = q.collect()")
+            append("print(df.head())")
+        }
     }
 
     private inner class PlanCanvas : JPanel() {

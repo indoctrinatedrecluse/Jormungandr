@@ -1,13 +1,19 @@
 package org.jormungandr.shell.update
 
+import com.intellij.ide.BrowserUtil
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.Messages
+import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
+import com.intellij.util.ui.UIUtil
 import org.jormungandr.shell.icon.JormungandrIcons
 import java.awt.*
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.*
 import javax.swing.border.CompoundBorder
 import javax.swing.border.EmptyBorder
@@ -24,16 +30,26 @@ class UpdateDialog(
 ) : DialogWrapper(project, true) {
 
     private val downloadManager = UpdateDownloadManager()
+    private val disposedFlag = AtomicBoolean(false)
     private var downloadedFile: File? = null
 
-    private val statusLabel = JLabel("Ready to download update package.")
+    private val statusLabel = JLabel(
+        if (info.downloadUrl.isBlank()) "Direct package asset unavailable; open release page in browser."
+        else "Ready to download update package."
+    )
     private val progressBar = JProgressBar(0, 100).apply {
         isStringPainted = true
         string = "0%"
         preferredSize = Dimension(520, 20)
     }
 
-    private val primaryActionBtn = JButton(if (info.isDeltaPatch) "⬇️ Download & Update Patch" else "⬇️ Download & Reinstall").apply {
+    private val primaryActionBtn = JButton(
+        when {
+            info.downloadUrl.isBlank() -> "🌐 Open Release Page"
+            info.isDeltaPatch -> "⬇️ Download & Update Patch"
+            else -> "⬇️ Download & Reinstall"
+        }
+    ).apply {
         font = font.deriveFont(Font.BOLD, 12f)
         cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
     }
@@ -204,16 +220,31 @@ class UpdateDialog(
         }
 
         primaryActionBtn.addActionListener {
-            if (downloadedFile != null) {
-                // Apply update and restart
-                val success = UpdateApplyManager.applyAndRestart(downloadedFile!!)
-                if (success) {
-                    close(OK_EXIT_CODE)
-                } else {
-                    Messages.showErrorDialog(
-                        "Failed to launch external updater handoff. Please check system permissions or try the standalone installer.",
-                        "Update Failed"
-                    )
+            if (info.downloadUrl.isBlank()) {
+                BrowserUtil.browse(info.htmlUrl)
+                close(OK_EXIT_CODE)
+                return@addActionListener
+            }
+            val fileToApply = downloadedFile
+            if (fileToApply != null) {
+                primaryActionBtn.isEnabled = false
+                primaryActionBtn.text = "Preparing Update..."
+                statusLabel.text = "Extracting and staging update package..."
+                ApplicationManager.getApplication().executeOnPooledThread {
+                    val success = UpdateApplyManager.applyAndRestart(fileToApply)
+                    ApplicationManager.getApplication().invokeLater({
+                        if (disposedFlag.get()) return@invokeLater
+                        if (success) {
+                            close(OK_EXIT_CODE)
+                        } else {
+                            primaryActionBtn.isEnabled = true
+                            primaryActionBtn.text = "Retry Apply"
+                            Messages.showErrorDialog(
+                                "Failed to launch external updater handoff. Please check system permissions or try the standalone installer.",
+                                "Update Failed"
+                            )
+                        }
+                    }, ModalityState.any())
                 }
             } else {
                 startDownload()
@@ -230,28 +261,44 @@ class UpdateDialog(
 
     override fun createActions(): Array<Action> = emptyArray() // Handled in custom footer
 
+    override fun doCancelAction() {
+        downloadManager.cancel()
+        super.doCancelAction()
+    }
+
+    override fun dispose() {
+        disposedFlag.set(true)
+        downloadManager.cancel()
+        super.dispose()
+    }
+
     private fun startDownload() {
         primaryActionBtn.isEnabled = false
         primaryActionBtn.text = "Downloading..."
         cancelBtn.text = "Cancel"
         statusLabel.text = "Connecting to GitHub Releases server..."
 
-        Thread {
-            val file = downloadManager.download(info.downloadUrl, info.downloadSize) { bytesRead, totalBytes, percent ->
-                SwingUtilities.invokeLater {
-                    progressBar.value = percent
-                    progressBar.string = "$percent%"
-                    val readStr = info.formatSize(bytesRead)
-                    val totalStr = info.formatSize(totalBytes)
-                    statusLabel.text = "Downloading patch: $readStr / $totalStr ($percent%)..."
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val result = runCatching {
+                downloadManager.download(info.downloadUrl, info.downloadSize, info.expectedSha256) { bytesRead, totalBytes, percent ->
+                    ApplicationManager.getApplication().invokeLater({
+                        if (disposedFlag.get()) return@invokeLater
+                        progressBar.value = percent
+                        progressBar.string = "$percent%"
+                        val readStr = info.formatSize(bytesRead)
+                        val totalStr = info.formatSize(totalBytes)
+                        statusLabel.text = "Downloading patch: $readStr / $totalStr ($percent%)..."
+                    }, ModalityState.any())
                 }
             }
 
-            SwingUtilities.invokeLater {
+            ApplicationManager.getApplication().invokeLater({
+                if (disposedFlag.get()) return@invokeLater
+                val file = result.getOrNull()
                 if (file != null && file.exists()) {
                     downloadedFile = file
                     statusLabel.text = "✅ Download verified! Ready to apply patch."
-                    statusLabel.foreground = Color(22, 101, 52)
+                    statusLabel.foreground = JBColor(Color(22, 101, 52), Color(74, 222, 128))
                     progressBar.value = 100
                     progressBar.string = "Complete (100%)"
                     primaryActionBtn.isEnabled = true
@@ -261,14 +308,14 @@ class UpdateDialog(
                         isExe -> "🚀 Launch Installer & Reinstall"
                         else -> "🔄 Restart & Reinstall"
                     }
-                    primaryActionBtn.background = Color(37, 99, 235)
                 } else {
-                    statusLabel.text = "❌ Download cancelled or failed."
-                    statusLabel.foreground = Color(185, 28, 28)
+                    val errMsg = result.exceptionOrNull()?.message
+                    statusLabel.text = if (errMsg != null) "❌ Download error: $errMsg" else "❌ Download cancelled or verification failed."
+                    statusLabel.foreground = JBColor(Color(185, 28, 28), Color(248, 113, 113))
                     primaryActionBtn.isEnabled = true
                     primaryActionBtn.text = "Retry Download"
                 }
-            }
-        }.start()
+            }, ModalityState.any())
+        }
     }
 }

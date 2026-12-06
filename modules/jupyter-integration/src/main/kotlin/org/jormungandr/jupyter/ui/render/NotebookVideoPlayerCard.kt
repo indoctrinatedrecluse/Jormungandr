@@ -116,8 +116,9 @@ class NotebookVideoPlayerCard(
         header.add(headerActions, BorderLayout.EAST)
         add(header, BorderLayout.NORTH)
 
-        // Center: Preview Canvas
-        add(previewCanvas, BorderLayout.CENTER)
+        // Center: Embedded JCEF HTML5 video when available, otherwise real metadata preview canvas
+        val centerComp: JComponent = createJcefVideoPanelOrNull() ?: previewCanvas
+        add(centerComp, BorderLayout.CENTER)
 
         // Bottom: Controls
         val controlBar = JPanel(BorderLayout(6, 0)).apply {
@@ -152,7 +153,11 @@ class NotebookVideoPlayerCard(
             addChangeListener {
                 if (scrubber.valueIsAdjusting) {
                     currentPositionMs = scrubber.value * 100L
-                    timeLabel.text = "%02d:%02d / 00:15".format(currentPositionMs / 60000, (currentPositionMs / 1000) % 60)
+                    val totSec = totalDurationMs / 1000
+                    timeLabel.text = "%02d:%02d / %02d:%02d".format(
+                        currentPositionMs / 60000, (currentPositionMs / 1000) % 60,
+                        totSec / 60, totSec % 60
+                    )
                     previewCanvas.setTime(currentPositionMs.toDouble() / totalDurationMs)
                 }
             }
@@ -198,7 +203,72 @@ class NotebookVideoPlayerCard(
         }.getOrDefault(ByteArray(0))
     }
 
-    private class VideoPreviewCanvas : JPanel() {
+    private fun createJcefVideoPanelOrNull(): JComponent? {
+        if (videoBytes.isEmpty()) return null
+        return runCatching {
+            val jcefAppClass = Class.forName("com.intellij.ui.jcef.JBCefApp")
+            val isSupported = jcefAppClass.getMethod("isSupported").invoke(null) as? Boolean ?: false
+            if (!isSupported) return null
+
+            val browserClass = Class.forName("com.intellij.ui.jcef.JBCefBrowser")
+            val browser = browserClass.getDeclaredConstructor().newInstance()
+            val safeMime = when {
+                mimeType.contains("webm", ignoreCase = true) -> "video/webm"
+                mimeType.contains("ogg", ignoreCase = true) -> "video/ogg"
+                else -> "video/mp4"
+            }
+            val b64 = Base64.getEncoder().encodeToString(videoBytes)
+            val html = """
+                <!DOCTYPE html><html><body style="margin:0;background:#0f172a;display:flex;align-items:center;justify-content:center;height:100vh;">
+                <video controls style="max-width:100%;max-height:100%;outline:none;">
+                  <source src="data:$safeMime;base64,$b64" type="$safeMime" />
+                  Unsupported video codec ($safeMime)
+                </video>
+                </body></html>
+            """.trimIndent()
+            browserClass.getMethod("loadHTML", String::class.java).invoke(browser, html)
+            val comp = browserClass.getMethod("getComponent").invoke(browser) as JComponent
+            comp.preferredSize = Dimension(360, 200)
+            comp
+        }.getOrNull()
+    }
+
+    private fun extractVideoMetadataSummary(): String {
+        if (videoBytes.isEmpty()) return "Empty stream | 0 B"
+        val container = when {
+            videoBytes.size >= 12 && videoBytes[4] == 'f'.code.toByte() && videoBytes[5] == 't'.code.toByte() -> "MP4/ISO-BMFF"
+            videoBytes.size >= 4 && videoBytes[0] == 0x1A.toByte() && videoBytes[1] == 0x45.toByte() -> "WebM/MKV"
+            videoBytes.size >= 4 && videoBytes[0] == 'O'.code.toByte() && videoBytes[1] == 'g'.code.toByte() -> "Ogg Video"
+            else -> mimeType.uppercase()
+        }
+        val sizeKb = "%.1f KB".format(videoBytes.size / 1024.0)
+        // Attempt ISO-BMFF 'mvhd' duration parse (timescale @ +12, duration @ +16 for v0)
+        var durStr = ""
+        val mvhd = byteArrayOf('m'.code.toByte(), 'v'.code.toByte(), 'h'.code.toByte(), 'd'.code.toByte())
+        outer@ for (i in 0..(videoBytes.size - 24)) {
+            if (videoBytes[i] == mvhd[0] && videoBytes[i + 1] == mvhd[1] && videoBytes[i + 2] == mvhd[2] && videoBytes[i + 3] == mvhd[3]) {
+                val version = videoBytes[i + 4].toInt() and 0xFF
+                if (version == 0 && i + 24 <= videoBytes.size) {
+                    val timescale = ((videoBytes[i + 16].toInt() and 0xFF) shl 24) or
+                        ((videoBytes[i + 17].toInt() and 0xFF) shl 16) or
+                        ((videoBytes[i + 18].toInt() and 0xFF) shl 8) or
+                        (videoBytes[i + 19].toInt() and 0xFF)
+                    val duration = ((videoBytes[i + 20].toInt() and 0xFF) shl 24) or
+                        ((videoBytes[i + 21].toInt() and 0xFF) shl 16) or
+                        ((videoBytes[i + 22].toInt() and 0xFF) shl 8) or
+                        (videoBytes[i + 23].toInt() and 0xFF)
+                    if (timescale > 0 && duration >= 0) {
+                        val secs = duration.toDouble() / timescale.toDouble()
+                        durStr = " | %.1fs".format(secs)
+                    }
+                }
+                break@outer
+            }
+        }
+        return "$container | $sizeKb$durStr"
+    }
+
+    private inner class VideoPreviewCanvas : JPanel() {
         private var timeProgress = 0.0
 
         init {
@@ -255,10 +325,10 @@ class NotebookVideoPlayerCard(
             )
             g2.fill(poly)
 
-            // Time & Format overlay badge
+            // Real Container Metadata & Progress overlay badge
             g2.font = Font("Consolas", Font.BOLD, 11)
             g2.color = Color(226, 232, 240)
-            g2.drawString("1080p | 60 FPS | H.264", 12, h - 12)
+            g2.drawString(extractVideoMetadataSummary(), 12, h - 12)
             val pct = (timeProgress * 100).toInt()
             g2.drawString("$pct%", w - 42, h - 12)
         }

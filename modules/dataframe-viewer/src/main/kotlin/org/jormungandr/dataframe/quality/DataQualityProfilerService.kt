@@ -335,7 +335,18 @@ object DataQualityProfilerService {
             }
 
             is DataValidationRule.RegexPattern -> {
-                val regex = Regex(rule.pattern)
+                val regex = runCatching { Regex(rule.pattern) }.getOrElse { ex ->
+                    return RuleValidationResult(
+                        ruleType = rule.ruleType,
+                        column = rule.column,
+                        description = "Invalid regex '${rule.pattern}': ${ex.message}",
+                        passed = false,
+                        violationsCount = df.rowCount.coerceAtLeast(1),
+                        totalEvaluated = df.rowCount.coerceAtLeast(1),
+                        passPercentage = 0.0,
+                        sampleViolations = listOf("Invalid regular expression syntax: ${ex.message}")
+                    )
+                }
                 for ((idx, row) in df.rows.withIndex()) {
                     val str = row.getOrNull(colIdx)?.toString()
                     if (str != null && !regex.matches(str)) {
@@ -416,6 +427,7 @@ object DataQualityProfilerService {
             val nullable = col.nullCount > 0
             val checks = mutableListOf<String>()
 
+            val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
             rules.filter { it.column == col.name }.forEach { r ->
                 when (r) {
                     is DataValidationRule.Range -> {
@@ -423,10 +435,10 @@ object DataQualityProfilerService {
                             checks.add("Check.in_range(${r.min}, ${r.max})")
                         }
                     }
-                    is DataValidationRule.RegexPattern -> checks.add("Check.str_matches(r'${r.pattern}')")
+                    is DataValidationRule.RegexPattern -> checks.add("Check.str_matches(\"${escPy(r.pattern)}\")")
                     is DataValidationRule.Unique -> checks.add("Check(lambda s: s.is_unique, name='unique')")
                     is DataValidationRule.EnumSet -> {
-                        val setStr = r.allowedValues.joinToString(", ") { "\"$it\"" }
+                        val setStr = r.allowedValues.joinToString(", ") { "\"${escPy(it)}\"" }
                         checks.add("Check.isin([$setStr])")
                     }
                     else -> {}
@@ -434,7 +446,7 @@ object DataQualityProfilerService {
             }
 
             val checkStr = if (checks.isNotEmpty()) ", checks=[${checks.joinToString(", ")}]" else ""
-            sb.appendLine("    \"${col.name}\": Column($typeStr, nullable=$nullable$checkStr),")
+            sb.appendLine("    \"${escPy(col.name)}\": Column($typeStr, nullable=$nullable$checkStr),")
         }
 
         sb.appendLine("})")

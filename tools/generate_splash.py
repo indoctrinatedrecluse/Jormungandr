@@ -13,11 +13,12 @@ from PIL import Image, ImageDraw, ImageFont
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 SPLASH_DIR = os.path.join(PROJECT_ROOT, "modules", "platform-shell", "src", "main", "resources", "splash")
 ASSETS_DIR = os.path.join(PROJECT_ROOT, "assets", "splash")
-ARTIFACTS_DIR = r"C:\Users\RECLUSE\.gemini\antigravity\brain\da496499-6d63-4486-afff-f012f0e27664"
+ARTIFACTS_DIR = os.environ.get("JORMUNGANDR_ARTIFACTS_DIR", "")
 
 os.makedirs(SPLASH_DIR, exist_ok=True)
 os.makedirs(ASSETS_DIR, exist_ok=True)
-os.makedirs(ARTIFACTS_DIR, exist_ok=True)
+if ARTIFACTS_DIR:
+    os.makedirs(ARTIFACTS_DIR, exist_ok=True)
 
 # Master serpent transparent icon (1024x1024)
 SERPENT_PATH = os.path.join(PROJECT_ROOT, "modules", "platform-shell", "src", "main", "resources", "icons", "jormungandr_master.png")
@@ -212,7 +213,8 @@ master_hd_frame = render_frame_2x(15)
 splash_2x_path = os.path.join(SPLASH_DIR, "splash@2x.png")
 master_hd_frame.save(splash_2x_path, "PNG", optimize=True)
 master_hd_frame.save(os.path.join(ASSETS_DIR, "splash@2x.png"), "PNG", optimize=True)
-master_hd_frame.save(os.path.join(ARTIFACTS_DIR, "splash@2x.png"), "PNG", optimize=True)
+if ARTIFACTS_DIR:
+    master_hd_frame.save(os.path.join(ARTIFACTS_DIR, "splash@2x.png"), "PNG", optimize=True)
 print(f"Generated splash@2x.png: {splash_2x_path} (1280x820)")
 
 # 2. High-quality downscaled 1x splash.png (640x410)
@@ -220,7 +222,8 @@ splash_1x = master_hd_frame.resize((WIDTH_1X, HEIGHT_1X), Image.Resampling.LANCZ
 splash_1x_path = os.path.join(SPLASH_DIR, "splash.png")
 splash_1x.save(splash_1x_path, "PNG", optimize=True)
 splash_1x.save(os.path.join(ASSETS_DIR, "splash.png"), "PNG", optimize=True)
-splash_1x.save(os.path.join(ARTIFACTS_DIR, "splash.png"), "PNG", optimize=True)
+if ARTIFACTS_DIR:
+    splash_1x.save(os.path.join(ARTIFACTS_DIR, "splash.png"), "PNG", optimize=True)
 print(f"Generated splash.png: {splash_1x_path} (640x410)")
 
 # 3. High-Definition animated GIF89a (1280x820, 40 frames @ 75ms)
@@ -247,14 +250,15 @@ gif_frames[0].save(
     loop=0,
     optimize=True
 )
-gif_frames[0].save(
-    os.path.join(ARTIFACTS_DIR, "splash.gif"),
-    save_all=True,
-    append_images=gif_frames[1:],
-    duration=FRAME_DURATION,
-    loop=0,
-    optimize=True
-)
+if ARTIFACTS_DIR:
+    gif_frames[0].save(
+        os.path.join(ARTIFACTS_DIR, "splash.gif"),
+        save_all=True,
+        append_images=gif_frames[1:],
+        duration=FRAME_DURATION,
+        loop=0,
+        optimize=True
+    )
 print(f"Generated High-Definition splash.gif: {splash_gif_path} ({os.path.getsize(splash_gif_path)} bytes)")
 
 print("All high-definition splash screen assets generated successfully!")

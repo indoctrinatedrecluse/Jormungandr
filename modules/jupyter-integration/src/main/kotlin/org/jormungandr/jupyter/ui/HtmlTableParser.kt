@@ -36,66 +36,75 @@ object HtmlTableParser {
     fun parse(html: String): ParsedTable? {
         if (!isHtmlTable(html)) return null
 
-        val tableContent = extractBetween(html, "<table", "</table>") ?: return null
+        val headerRows = mutableListOf<List<String>>()
+        val bodyRows = mutableListOf<List<String>>()
+        var currentRow: MutableList<String>? = null
+        var inCell = false
+        var cellIsHeader = false
+        var currentColspan = 1
+        val cellBuf = StringBuilder()
+        var inStyleOrScript = false
+        var tableDepth = 0
 
-        val rows = mutableListOf<List<String>>()
-        val rowRegex = Regex("<tr[^>]*>([\\s\\S]*?)</tr>", RegexOption.IGNORE_CASE)
-        val thRegex = Regex("<th[^>]*>([\\s\\S]*?)</th>", RegexOption.IGNORE_CASE)
-        val tdRegex = Regex("<td[^>]*>([\\s\\S]*?)</td>", RegexOption.IGNORE_CASE)
+        val callback = object : javax.swing.text.html.HTMLEditorKit.ParserCallback() {
+            override fun handleStartTag(t: javax.swing.text.html.HTML.Tag, a: javax.swing.text.MutableAttributeSet, pos: Int) {
+                val name = t.toString().lowercase()
+                when (name) {
+                    "table" -> tableDepth++
+                    "style", "script" -> inStyleOrScript = true
+                    "tr" -> if (tableDepth == 1) currentRow = mutableListOf()
+                    "th", "td" -> if (tableDepth == 1 && currentRow != null) {
+                        inCell = true
+                        cellIsHeader = (name == "th")
+                        currentColspan = (a.getAttribute(javax.swing.text.html.HTML.Attribute.COLSPAN)?.toString()?.toIntOrNull() ?: 1).coerceIn(1, 32)
+                        cellBuf.setLength(0)
+                    }
+                }
+            }
 
-        var headerRow: List<String>? = null
+            override fun handleEndTag(t: javax.swing.text.html.HTML.Tag, pos: Int) {
+                val name = t.toString().lowercase()
+                when (name) {
+                    "style", "script" -> inStyleOrScript = false
+                    "th", "td" -> if (tableDepth == 1 && inCell) {
+                        val text = cellBuf.toString().replace('\u00A0', ' ').trim()
+                        repeat(currentColspan) { currentRow?.add(text) }
+                        inCell = false
+                    }
+                    "tr" -> if (tableDepth == 1 && currentRow != null) {
+                        val row = currentRow!!
+                        if (row.isNotEmpty()) {
+                            if (cellIsHeader && headerRows.isEmpty() && bodyRows.isEmpty()) {
+                                headerRows.add(row)
+                            } else {
+                                bodyRows.add(row)
+                            }
+                        }
+                        currentRow = null
+                        cellIsHeader = false
+                    }
+                    "table" -> if (tableDepth > 0) tableDepth--
+                }
+            }
 
-        val matches = rowRegex.findAll(tableContent)
-        for (match in matches) {
-            val rowHtml = match.groupValues[1]
-
-            val thCells = thRegex.findAll(rowHtml).map { cleanCell(it.groupValues[1]) }.toList()
-            val tdCells = tdRegex.findAll(rowHtml).map { cleanCell(it.groupValues[1]) }.toList()
-
-            if (headerRow == null && thCells.isNotEmpty() && tdCells.isEmpty()) {
-                headerRow = thCells
-            } else if (thCells.isNotEmpty() || tdCells.isNotEmpty()) {
-                val fullRow = mutableListOf<String>()
-                fullRow.addAll(thCells)
-                fullRow.addAll(tdCells)
-                rows.add(fullRow)
+            override fun handleText(data: CharArray, pos: Int) {
+                if (tableDepth == 1 && inCell && !inStyleOrScript) {
+                    cellBuf.append(data)
+                }
             }
         }
 
-        if (rows.isEmpty()) return null
+        javax.swing.text.html.parser.ParserDelegator().parse(java.io.StringReader(html), callback, true)
 
-        val finalHeaders = if (headerRow != null && headerRow.isNotEmpty()) {
-            headerRow
-        } else {
-            val first = rows.removeAt(0)
-            first
-        }
+        if (bodyRows.isEmpty() && headerRows.isEmpty()) return null
 
-        // Align row sizes with header length if index columns are present
-        val normalizedHeaders = finalHeaders.mapIndexed { idx, h -> if (h.isBlank()) "index" else h }
+        val rawHeaders = if (headerRows.isNotEmpty()) headerRows.first() else bodyRows.removeAt(0)
+        if (bodyRows.isEmpty() && rawHeaders.isEmpty()) return null
 
+        val normalizedHeaders = rawHeaders.mapIndexed { _, h -> if (h.isBlank()) "index" else h }
         return ParsedTable(
             headers = normalizedHeaders,
-            rows = rows
+            rows = bodyRows
         )
-    }
-
-    private fun cleanCell(html: String): String {
-        return html
-            .replace(Regex("<[^>]*>"), "") // strip nested tags
-            .replace("&nbsp;", " ")
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .trim()
-    }
-
-    private fun extractBetween(source: String, startTag: String, endTag: String): String? {
-        val sIdx = source.indexOf(startTag, ignoreCase = true)
-        if (sIdx < 0) return null
-        val eIdx = source.indexOf(endTag, sIdx, ignoreCase = true)
-        if (eIdx < 0) return null
-        return source.substring(sIdx, eIdx + endTag.length)
     }
 }

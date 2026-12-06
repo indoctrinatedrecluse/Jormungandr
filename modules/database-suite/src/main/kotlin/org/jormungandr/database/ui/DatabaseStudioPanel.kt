@@ -63,7 +63,8 @@ class DatabaseStudioPanel(private val project: Project? = null) : JPanel(BorderL
     }
 
     init {
-        // Ensure default sample connections across all supported SQL and NoSQL engines are registered
+        // Hydrate persisted connections first; seed sample connections only when none exist
+        DatabaseConnectionManager.loadPersistedConfigs()
         if (DatabaseConnectionManager.getAllConfigs().isEmpty()) {
             seedInitialConnections()
         }
@@ -165,7 +166,7 @@ class DatabaseStudioPanel(private val project: Project? = null) : JPanel(BorderL
             font = font.deriveFont(Font.PLAIN, 11f)
             toolTipText = "Open Remote S3 / GCS Data Lake Explorer"
             addActionListener {
-                tabbedPane.selectedIndex = 6
+                tabbedPane.selectedIndex = 7
                 dataLakeStudioPanel.refreshConnections()
             }
         }
@@ -331,17 +332,18 @@ class DatabaseStudioPanel(private val project: Project? = null) : JPanel(BorderL
 
                 // Context menu for SQL TableMetadata
                 if (userObj is TableMetadata && SwingUtilities.isRightMouseButton(e)) {
+                    val quotedTbl = org.jormungandr.core.util.SecurityEscaper.quoteSqlIdentifier(userObj.name)
                     val menu = JPopupMenu()
-                    menu.add(JMenuItem("SELECT * FROM ${userObj.name} LIMIT 100").apply {
+                    menu.add(JMenuItem("SELECT * FROM $quotedTbl LIMIT 100").apply {
                         addActionListener {
-                            consolePanel.setQueryText("SELECT * FROM ${userObj.name} LIMIT 100;")
+                            consolePanel.setQueryText("SELECT * FROM $quotedTbl LIMIT 100;")
                             tabbedPane.selectedIndex = 0
                             consolePanel.executeCurrentQuery()
                         }
                     })
-                    menu.add(JMenuItem("SELECT COUNT(*) FROM ${userObj.name}").apply {
+                    menu.add(JMenuItem("SELECT COUNT(*) FROM $quotedTbl").apply {
                         addActionListener {
-                            consolePanel.setQueryText("SELECT COUNT(*) AS total_count FROM ${userObj.name};")
+                            consolePanel.setQueryText("SELECT COUNT(*) AS total_count FROM $quotedTbl;")
                             tabbedPane.selectedIndex = 0
                             consolePanel.executeCurrentQuery()
                         }
@@ -387,12 +389,13 @@ class DatabaseStudioPanel(private val project: Project? = null) : JPanel(BorderL
                         tabbedPane.selectedIndex = 5
                     }
                     str.contains("Data Lake") || str.startsWith("🌊") -> {
-                        tabbedPane.selectedIndex = 6
+                        tabbedPane.selectedIndex = 7
                         dataLakeStudioPanel.refreshConnections()
                     }
                     userObj is TableMetadata -> {
                         if (e.clickCount == 2) {
-                            consolePanel.setQueryText("SELECT * FROM ${userObj.name} LIMIT 100;")
+                            val quotedTbl = org.jormungandr.core.util.SecurityEscaper.quoteSqlIdentifier(userObj.name)
+                            consolePanel.setQueryText("SELECT * FROM $quotedTbl LIMIT 100;")
                             tabbedPane.selectedIndex = 0
                             consolePanel.executeCurrentQuery()
                         }

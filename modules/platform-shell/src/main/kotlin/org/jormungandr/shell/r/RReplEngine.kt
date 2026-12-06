@@ -54,7 +54,14 @@ class RReplEngine(
         val installInfo = discoveryService.getInstallation()
 
         if (!installInfo.isAvailable) {
-            return executeSimulated(code, startTime)
+            return RReplExecutionResult(
+                stdout = "",
+                stderr = "R runtime not detected (${installInfo.version}). Install R/Rscript or configure custom path to execute R code.",
+                exitCode = 127,
+                generatedPlotFiles = emptyList(),
+                exportedCsvFiles = emptyList(),
+                executionTimeMs = System.currentTimeMillis() - startTime
+            )
         }
 
         val hasPlotting = detectsPlotting(code)
@@ -87,12 +94,16 @@ class RReplEngine(
                 .redirectErrorStream(false)
                 .start()
 
-            val stdout = process.inputStream.bufferedReader().readText()
-            val stderr = process.errorStream.bufferedReader().readText()
+            var stdout = ""
+            var stderr = ""
+            val outThread = Thread { runCatching { stdout = process.inputStream.bufferedReader().readText() } }.apply { isDaemon = true; start() }
+            val errThread = Thread { runCatching { stderr = process.errorStream.bufferedReader().readText() } }.apply { isDaemon = true; start() }
             val finished = process.waitFor(30, TimeUnit.SECONDS)
 
             if (!finished) {
                 process.destroyForcibly()
+                outThread.join(500)
+                errThread.join(500)
                 return RReplExecutionResult(
                     stdout = stdout,
                     stderr = "$stderr\n[Execution timed out after 30 seconds]",
@@ -102,6 +113,8 @@ class RReplEngine(
                     executionTimeMs = System.currentTimeMillis() - startTime
                 )
             }
+            outThread.join(2000)
+            errThread.join(2000)
 
             // Dispatch intercepted plots
             tempPlotFile?.let { pFile ->
@@ -200,6 +213,11 @@ class RReplEngine(
             sb.appendLine("png(\"$normalizedPath\", width=1400, height=900, res=150)")
         }
 
+        sb.appendLine("View <- function(x, title = NULL) {")
+        sb.appendLine("  .jormungandr_target_df <<- as.data.frame(x)")
+        sb.appendLine("  invisible(x)")
+        sb.appendLine("}")
+        sb.appendLine("inspect <- View")
         sb.appendLine("tryCatch({")
         sb.appendLine(userCode)
         sb.appendLine("}, finally = {")

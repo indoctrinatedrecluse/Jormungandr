@@ -18,8 +18,8 @@ package org.jormungandr.dataframe.quality
 
 import org.jormungandr.dataframe.model.DataFrame
 import org.jormungandr.dataframe.model.DataTypeCategory
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -32,7 +32,7 @@ object EdaReportGenerator {
 
     fun generateHtmlReport(df: DataFrame): String {
         val scorecard = DataQualityProfilerService.analyzeQuality(df)
-        val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(Date())
+        val timestamp = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").format(LocalDateTime.now())
         val numericCols = df.columns.filter { it.isNumeric }
         val categoricalCols = df.columns.filter { it.category == DataTypeCategory.STRING || it.category == DataTypeCategory.OBJECT }
         val dateCols = df.columns.filter { it.category == DataTypeCategory.DATETIME }
@@ -48,6 +48,7 @@ object EdaReportGenerator {
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Jörmungandr EDA Report: ${escapeHtml(df.name)}</title>
     <style>
@@ -113,7 +114,7 @@ object EdaReportGenerator {
             <span class="meta-tag">Generated: ${timestamp}</span>
         </div>
         <div class="meta-tag" style="background: ${scorecardColor(scorecard.overallHealthScore)}; color: #fff; font-weight: 700;">
-            Health Grade: ${scorecard.healthGrade} (${"%.1f".format(scorecard.overallHealthScore)}%)
+            Health Grade: ${escapeHtml(scorecard.healthGrade)} (${"%.1f".format(scorecard.overallHealthScore)}%)
         </div>
     </header>
 
@@ -186,14 +187,14 @@ object EdaReportGenerator {
                 """
                 <tr>
                     <td><b>${escapeHtml(col.name)}</b></td>
-                    <td><span class="badge $badgeClass">${col.typeName}</span></td>
+                    <td><span class="badge $badgeClass">${escapeHtml(col.typeName)}</span></td>
                     <td>
                         ${col.nullCount} (${"%.1f".format(col.nullPercentage)}%)
                         <div class="bar-container"><div class="bar-fill bar-fill-null" style="width: ${col.nullPercentage}%;"></div></div>
                     </td>
                     <td>${col.distinctCount}</td>
-                    <td>${col.minVal ?: "-"}</td>
-                    <td>${col.maxVal ?: "-"}</td>
+                    <td>${col.minVal?.let { escapeHtml(it) } ?: "-"}</td>
+                    <td>${col.maxVal?.let { escapeHtml(it) } ?: "-"}</td>
                     <td>${col.meanVal?.let { "%.2f".format(it) } ?: "-"}</td>
                     <td>${col.stdDev?.let { "%.2f".format(it) } ?: "-"}</td>
                     <td>${col.iqr?.let { "%.2f".format(it) } ?: "-"}</td>
@@ -226,14 +227,14 @@ object EdaReportGenerator {
             <div class="col-card">
                 <div class="col-card-header">
                     <span class="col-card-title">${escapeHtml(col.name)}</span>
-                    <span class="meta-tag">${col.typeName}</span>
+                    <span class="meta-tag">${escapeHtml(col.typeName)}</span>
                 </div>
                 <div class="stats-kv">
                     <div><span>Total Count</span><span>${col.totalCount}</span></div>
                     <div><span>Distinct</span><span>${col.distinctCount}</span></div>
                     <div><span>Missing Rate</span><span>${"%.1f".format(col.nullPercentage)}%</span></div>
-                    <div><span>Min Value</span><span>${col.minVal ?: "-"}</span></div>
-                    <div><span>Max Value</span><span>${col.maxVal ?: "-"}</span></div>
+                    <div><span>Min Value</span><span>${col.minVal?.let { escapeHtml(it) } ?: "-"}</span></div>
+                    <div><span>Max Value</span><span>${col.maxVal?.let { escapeHtml(it) } ?: "-"}</span></div>
                     <div><span>Mean &plusmn; Std</span><span>${col.meanVal?.let { "%.2f".format(it) } ?: "-"}</span></div>
                     <div><span>Median (Q2)</span><span>${col.medianVal?.let { "%.2f".format(it) } ?: "-"}</span></div>
                     <div><span>IQR (Q3 - Q1)</span><span>${col.iqr?.let { "%.2f".format(it) } ?: "-"}</span></div>

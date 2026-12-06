@@ -78,14 +78,14 @@ class WebPlotViewComponent(
 
     private fun buildHeader() {
         headerBar.isOpaque = true
-        headerBar.background = Color(241, 245, 249)
+        headerBar.background = com.intellij.ui.JBColor(Color(241, 245, 249), Color(43, 45, 48))
         headerBar.border = EmptyBorder(4, 8, 4, 8)
 
         val left = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply { isOpaque = false }
         badgeLabel.font = badgeLabel.font.deriveFont(Font.BOLD, 11f)
-        badgeLabel.foreground = Color(37, 99, 235)
+        badgeLabel.foreground = com.intellij.ui.JBColor(Color(37, 99, 235), Color(96, 165, 250))
         titleLabel.font = titleLabel.font.deriveFont(Font.BOLD, 12f)
-        titleLabel.foreground = Color(30, 41, 59)
+        titleLabel.foreground = com.intellij.ui.JBColor(Color(30, 41, 59), Color(226, 232, 240))
 
         left.add(badgeLabel)
         left.add(titleLabel)
@@ -150,10 +150,10 @@ class WebPlotViewComponent(
             badgeLabel.text = ""
             titleLabel.text = "No active interactive plot"
             val placeholder = JPanel(GridBagLayout()).apply {
-                background = Color(248, 250, 252)
+                background = com.intellij.ui.JBColor(Color(248, 250, 252), Color(30, 31, 34))
                 val label = JLabel("🌐 No interactive web or 3D plots loaded yet.").apply {
                     font = font.deriveFont(Font.PLAIN, 13f)
-                    foreground = Color(148, 163, 184)
+                    foreground = com.intellij.ui.JBColor(Color(148, 163, 184), Color(130, 145, 166))
                 }
                 add(label)
             }

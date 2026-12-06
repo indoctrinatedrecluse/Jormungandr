@@ -38,7 +38,7 @@ class VisualQueryBuilderTest {
             dialect = DatabaseDialect.SQLITE,
             databaseName = ":memory:"
         )
-        sqliteConn = DatabaseConnectionManager.connect(sqliteConfig)
+        sqliteConn = checkNotNull(DatabaseConnectionManager.connect(sqliteConfig))
         sqliteConn.createStatement().use { st ->
             st.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT, country TEXT);")
             st.execute("CREATE TABLE orders (order_id INTEGER PRIMARY KEY, customer_id INTEGER, amount REAL);")
@@ -53,7 +53,7 @@ class VisualQueryBuilderTest {
             dialect = DatabaseDialect.DUCKDB,
             databaseName = ":memory:"
         )
-        duckConn = DatabaseConnectionManager.connect(duckConfig)
+        duckConn = checkNotNull(DatabaseConnectionManager.connect(duckConfig))
         duckConn.createStatement().use { st ->
             st.execute("CREATE TABLE products (sku VARCHAR, category VARCHAR, price DOUBLE);")
             st.execute("INSERT INTO products VALUES ('P1', 'Electronics', 499.99), ('P2', 'Electronics', 99.99), ('P3', 'Books', 24.50);")

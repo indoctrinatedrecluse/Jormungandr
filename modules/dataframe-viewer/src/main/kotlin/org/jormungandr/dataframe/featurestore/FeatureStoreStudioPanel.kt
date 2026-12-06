@@ -23,8 +23,9 @@ import com.intellij.ui.table.JBTable
 import org.jormungandr.dataframe.model.DataFrame
 import java.awt.*
 import java.awt.datatransfer.StringSelection
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import javax.swing.*
 import javax.swing.border.CompoundBorder
 import javax.swing.border.EmptyBorder
@@ -42,9 +43,11 @@ class FeatureStoreStudioPanel(
 
     private val providerCombo = JComboBox(FeatureStoreProvider.values())
     private val viewCombo = JComboBox(FeatureStoreEngine.getFeatureViews().map { it.name }.toTypedArray())
+    private val joinKeyCombo = JComboBox<String>().apply { isEditable = true }
+    private val timestampColCombo = JComboBox<String>().apply { isEditable = true }
 
     private val entitiesBadge = JBLabel("Entities: ${FeatureStoreEngine.getEntities().size}")
-    private val featuresBadge = JBLabel("Features: 5")
+    private val featuresBadge = JBLabel("Features: 0")
     private val snapshotsBadge = JBLabel("Snapshots: 0")
 
     private val featuresTableModel = DefaultTableModel(arrayOf("Feature Name", "Data Type", "Description"), 0)
@@ -56,15 +59,43 @@ class FeatureStoreStudioPanel(
     init {
         setupUI()
         updateFeatureViewDetails()
+        refreshColumnSelectors()
         refreshSnapshotsList()
     }
 
     fun setDataFrame(df: DataFrame) {
         this.activeDataFrame = df
-        if (FeatureStoreEngine.getSnapshots().isEmpty()) {
+        refreshColumnSelectors()
+        if (FeatureStoreEngine.getSnapshots().isEmpty() && !df.isEmpty) {
             FeatureStoreEngine.recordSnapshot(df, "INITIAL_LOAD", "Base observation dataset loaded")
             refreshSnapshotsList()
         }
+    }
+
+    private fun refreshColumnSelectors() {
+        val cols = activeDataFrame.columns.map { it.name }
+        val prevKey = joinKeyCombo.selectedItem?.toString()
+        val prevTs = timestampColCombo.selectedItem?.toString()
+
+        joinKeyCombo.removeAllItems()
+        timestampColCombo.removeAllItems()
+        cols.forEach { c ->
+            joinKeyCombo.addItem(c)
+            timestampColCombo.addItem(c)
+        }
+        val selectedView = viewCombo.selectedItem?.toString()?.let { name ->
+            FeatureStoreEngine.getFeatureViews().firstOrNull { it.name == name }
+        }
+        val defaultKey = selectedView?.entities?.firstOrNull()?.takeIf { it in cols }
+            ?: prevKey?.takeIf { it in cols }
+            ?: cols.firstOrNull { it.contains("id", ignoreCase = true) }
+            ?: selectedView?.entities?.firstOrNull()
+            ?: "user_id"
+        val defaultTs = prevTs?.takeIf { it in cols }
+            ?: cols.firstOrNull { it.contains("time", ignoreCase = true) || it.contains("date", ignoreCase = true) || it.contains("ts", ignoreCase = true) }
+            ?: "event_timestamp"
+        joinKeyCombo.selectedItem = defaultKey
+        timestampColCombo.selectedItem = defaultTs
     }
 
     private fun setupUI() {
@@ -87,7 +118,10 @@ class FeatureStoreStudioPanel(
         rightHeader.add(JBLabel("Feature View:"))
         rightHeader.add(viewCombo)
 
-        viewCombo.addActionListener { updateFeatureViewDetails() }
+        viewCombo.addActionListener {
+            updateFeatureViewDetails()
+            refreshColumnSelectors()
+        }
 
         val copyFeastBtn = JButton("Feast Code").apply {
             addActionListener {
@@ -123,9 +157,28 @@ class FeatureStoreStudioPanel(
         val rollbackBtn = JButton("⏮️ Rollback to Selected Snapshot").apply {
             addActionListener { rollbackToSelectedSnapshot() }
         }
+        val providerCodeBtn = JButton("Export Selected Provider Code").apply {
+            addActionListener {
+                val vName = viewCombo.selectedItem as? String ?: return@addActionListener
+                val provider = providerCombo.selectedItem as? FeatureStoreProvider ?: FeatureStoreProvider.FEAST
+                val code = when (provider) {
+                    FeatureStoreProvider.FEAST -> FeatureStoreEngine.generateFeastPythonConfig(vName)
+                    FeatureStoreProvider.HOPSWORKS -> FeatureStoreEngine.generateHopsworksPythonConfig(vName)
+                    FeatureStoreProvider.DELTA_LAKEHOUSE -> "# Delta Lakehouse Time-Travel Python snippet\nfrom deltalake import DeltaTable\ndt = DeltaTable('$vName')\ndf = dt.to_pandas()"
+                    FeatureStoreProvider.IN_MEMORY -> "# Jörmungandr In-Memory PIT Store active: $vName (${FeatureStoreEngine.getFeatureViewData(vName)?.rowCount ?: 0} rows)"
+                }
+                Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(code), null)
+                Messages.showInfoMessage("${provider.displayName} snippet copied to clipboard!", "Feature Store Export")
+            }
+        }
 
+        actionBar.add(JBLabel("Entity Key:"))
+        actionBar.add(joinKeyCombo)
+        actionBar.add(JBLabel("Timestamp Col:"))
+        actionBar.add(timestampColCombo)
         actionBar.add(pitJoinBtn)
         actionBar.add(rollbackBtn)
+        actionBar.add(providerCodeBtn)
         topPanel.add(actionBar, BorderLayout.SOUTH)
 
         // 2. Center Split (Features Schema + Time-Travel History)
@@ -166,13 +219,13 @@ class FeatureStoreStudioPanel(
 
     private fun refreshSnapshotsList() {
         while (snapshotsTableModel.rowCount > 0) snapshotsTableModel.removeRow(0)
-        val dfFormat = SimpleDateFormat("HH:mm:ss")
+        val dfFormat = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault())
         val snList = FeatureStoreEngine.getSnapshots()
         for (s in snList) {
             snapshotsTableModel.addRow(
                 arrayOf(
                     "v${s.version}",
-                    dfFormat.format(Date(s.timestampMs)),
+                    dfFormat.format(Instant.ofEpochMilli(s.timestampMs)),
                     s.rowCount.toString(),
                     s.changeType,
                     s.commitMessage
@@ -185,10 +238,14 @@ class FeatureStoreStudioPanel(
     private fun executePointInTimeJoin() {
         val selectedViewName = viewCombo.selectedItem as? String ?: return
         val view = FeatureStoreEngine.getFeatureViews().firstOrNull { it.name == selectedViewName } ?: return
+        val entityKey = joinKeyCombo.selectedItem?.toString()?.trim()?.ifBlank { null }
+            ?: view.entities.firstOrNull() ?: "user_id"
+        val tsCol = timestampColCombo.selectedItem?.toString()?.trim()?.ifBlank { null }
+            ?: "event_timestamp"
 
         val config = PointInTimeJoinConfig(
-            entityJoinKey = "user_id",
-            timestampColumn = "event_timestamp",
+            entityJoinKey = entityKey,
+            timestampColumn = tsCol,
             selectedFeatures = view.features.map { it.name }
         )
 

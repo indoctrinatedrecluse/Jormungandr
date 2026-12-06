@@ -1,8 +1,20 @@
+import org.gradle.api.services.BuildService
+import org.gradle.api.services.BuildServiceParameters
+
 plugins {
     id("java")
     kotlin("jvm") version "2.1.0" apply false
     id("org.jetbrains.intellij.platform") version "2.2.1" apply false
     id("org.jetbrains.intellij.platform.module") version "2.2.1" apply false
+}
+
+abstract class TestSerializationService : BuildService<BuildServiceParameters.None>
+
+val testSerializationService = gradle.sharedServices.registerIfAbsent(
+    "intellijTestSerialization",
+    TestSerializationService::class.java
+) {
+    maxParallelUsages.set(1)
 }
 
 allprojects {
@@ -20,6 +32,10 @@ subprojects {
         }
     }
 
+    tasks.withType<JavaCompile> {
+        options.encoding = "UTF-8"
+    }
+
     tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile> {
         compilerOptions {
             jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
@@ -32,5 +48,7 @@ subprojects {
 
     tasks.withType<Test> {
         useJUnitPlatform()
+        // Serialize IntelliJ Platform Test tasks to avoid concurrent ZipFileSystem races in plugin-structure
+        usesService(testSerializationService)
     }
 }

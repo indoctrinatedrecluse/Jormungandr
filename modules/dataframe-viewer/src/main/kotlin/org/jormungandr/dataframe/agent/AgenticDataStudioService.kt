@@ -80,6 +80,9 @@ object AgenticDataStudioService {
     fun translateNaturalLanguageQuery(df: DataFrame, userQuery: String): AgenticQueryResult {
         val lower = userQuery.lowercase().trim()
         val tbl = "active_df"
+        val escSqlId = { s: String -> org.jormungandr.core.util.SecurityEscaper.quoteSqlIdentifier(s, alwaysQuote = true) }
+        val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
+        val safeIdSuffix = { s: String -> org.jormungandr.core.util.SecurityEscaper.sanitizePythonIdentifier(s) }
 
         val numericCols = df.columns.filter { it.isNumeric }
         val stringCols = df.columns.filter { it.category == DataTypeCategory.STRING }
@@ -99,12 +102,12 @@ object AgenticDataStudioService {
             val sql = """
                 SELECT *
                 FROM $tbl
-                ORDER BY "$targetCol" DESC
+                ORDER BY ${escSqlId(targetCol)} DESC
                 LIMIT $limit;
             """.trimIndent()
 
             val pandas = """
-                res = df.sort_values(by='$targetCol', ascending=False).head($limit)
+                res = df.sort_values(by='${escPy(targetCol)}', ascending=False).head($limit)
                 print(res)
             """.trimIndent()
 
@@ -132,19 +135,30 @@ object AgenticDataStudioService {
                 else -> "AVG"
             }
 
+            val aliasName = "${aggFunc.lowercase()}_${safeIdSuffix(aggNumCol)}"
             val sql = """
-                SELECT "$groupCol", $aggFunc("$aggNumCol") AS ${aggFunc.lowercase()}_$aggNumCol, COUNT(*) AS count
+                SELECT ${escSqlId(groupCol)}, $aggFunc(${escSqlId(aggNumCol)}) AS $aliasName, COUNT(*) AS count
                 FROM $tbl
-                GROUP BY "$groupCol"
-                ORDER BY ${aggFunc.lowercase()}_$aggNumCol DESC
+                GROUP BY ${escSqlId(groupCol)}
+                ORDER BY $aliasName DESC
                 LIMIT 20;
             """.trimIndent()
 
-            val pandas = """
-                res = df.groupby('$groupCol').agg({'${aggNumCol}': '${aggFunc.lowercase()}', '$groupCol': 'count'})
-                res = res.rename(columns={'$groupCol': 'count'}).sort_values(by='${aggNumCol}', ascending=False).head(20)
+            val gPy = escPy(groupCol)
+            val aPy = escPy(aggNumCol)
+            val pandas = if (groupCol == aggNumCol) {
+                """
+                res = df.groupby('$gPy').agg(val=('$aPy', '${aggFunc.lowercase()}'), count=('$gPy', 'count')).reset_index()
+                res = res.sort_values(by='val', ascending=False).head(20)
                 print(res)
-            """.trimIndent()
+                """.trimIndent()
+            } else {
+                """
+                res = df.groupby('$gPy').agg(**{'$aPy': '${aggFunc.lowercase()}', '$gPy': 'count'}).rename(columns={'$gPy': 'count'}).reset_index()
+                res = res.sort_values(by='$aPy', ascending=False).head(20)
+                print(res)
+                """.trimIndent()
+            }
 
             return AgenticQueryResult(
                 originalPrompt = userQuery,
@@ -153,7 +167,7 @@ object AgenticDataStudioService {
                 explanation = "Grouped dataset by '$groupCol' and aggregated '$aggNumCol' using $aggFunc.",
                 suggestedChartType = "BAR",
                 suggestedXCol = groupCol,
-                suggestedYCol = "${aggFunc.lowercase()}_$aggNumCol"
+                suggestedYCol = aliasName
             )
         }
 
@@ -168,12 +182,12 @@ object AgenticDataStudioService {
             val sql = """
                 SELECT *
                 FROM $tbl
-                WHERE "$numCol" $op $threshold
+                WHERE ${escSqlId(numCol)} $op $threshold
                 LIMIT 100;
             """.trimIndent()
 
             val pandas = """
-                res = df[df['$numCol'] $op $threshold].head(100)
+                res = df[df['${escPy(numCol)}'] $op $threshold].head(100)
                 print(res)
             """.trimIndent()
 
@@ -192,17 +206,18 @@ object AgenticDataStudioService {
         if (dateCols.isNotEmpty() && (lower.contains("trend") || lower.contains("time") || lower.contains("over time") || lower.contains("daily"))) {
             val dateCol = dateCols.first().name
             val valCol = bestNumCol
+            val aliasName = "avg_${safeIdSuffix(valCol)}"
 
             val sql = """
-                SELECT "$dateCol", AVG("$valCol") AS avg_$valCol, COUNT(*) AS count
+                SELECT ${escSqlId(dateCol)}, AVG(${escSqlId(valCol)}) AS $aliasName, COUNT(*) AS count
                 FROM $tbl
-                GROUP BY "$dateCol"
-                ORDER BY "$dateCol" ASC
+                GROUP BY ${escSqlId(dateCol)}
+                ORDER BY ${escSqlId(dateCol)} ASC
                 LIMIT 100;
             """.trimIndent()
 
             val pandas = """
-                res = df.groupby('$dateCol')['$valCol'].mean().reset_index()
+                res = df.groupby('${escPy(dateCol)}')['${escPy(valCol)}'].mean().reset_index()
                 print(res)
             """.trimIndent()
 
@@ -213,7 +228,7 @@ object AgenticDataStudioService {
                 explanation = "Aggregated '$valCol' chronologically along time dimension '$dateCol'.",
                 suggestedChartType = "LINE",
                 suggestedXCol = dateCol,
-                suggestedYCol = "avg_$valCol"
+                suggestedYCol = aliasName
             )
         }
 

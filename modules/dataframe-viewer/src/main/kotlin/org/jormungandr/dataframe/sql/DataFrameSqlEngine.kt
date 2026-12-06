@@ -121,7 +121,7 @@ object DataFrameSqlEngine {
         val selectItems = parseSelectItems(rawSelectCols)
         val hasAggregates = selectItems.any { it.isAggregate }
         if (hasAggregates) {
-            return evaluateGlobalAggregate(df, filteredRows, selectItems)
+            return evaluateGlobalAggregate(df, filteredRows, selectItems, orderByClause, limitClause)
         }
 
         // Step D: Project columns
@@ -212,32 +212,77 @@ object DataFrameSqlEngine {
     private fun splitCommasTopLevel(str: String): List<String> {
         val results = mutableListOf<String>()
         var depth = 0
+        var inSingle = false
+        var inDouble = false
         var start = 0
         for (i in str.indices) {
-            when (str[i]) {
-                '(' -> depth++
-                ')' -> depth--
-                ',' -> if (depth == 0) {
+            val c = str[i]
+            val prev = if (i > 0) str[i - 1] else '\u0000'
+            when {
+                c == '\'' && !inDouble && prev != '\\' -> inSingle = !inSingle
+                c == '"' && !inSingle && prev != '\\' -> inDouble = !inDouble
+                !inSingle && !inDouble && c == '(' -> depth++
+                !inSingle && !inDouble && c == ')' -> depth = (depth - 1).coerceAtLeast(0)
+                !inSingle && !inDouble && c == ',' && depth == 0 -> {
                     results.add(str.substring(start, i))
                     start = i + 1
                 }
             }
         }
-        if (start < str.length) {
+        if (start <= str.length) {
             results.add(str.substring(start))
         }
         return results
     }
 
     private fun filterRows(df: DataFrame, whereClause: String): List<List<Any?>> {
-        // Simple condition parser handling AND/OR
-        val orParts = whereClause.split(Regex("\\s+OR\\s+", RegexOption.IGNORE_CASE))
+        val orParts = splitOutsideQuotes(whereClause, "OR")
         return df.rows.filter { row ->
             orParts.any { orBlock ->
-                val andParts = orBlock.split(Regex("\\s+AND\\s+", RegexOption.IGNORE_CASE))
+                val andParts = splitOutsideQuotes(orBlock, "AND")
                 andParts.all { condition -> evaluateCondition(df, row, condition.trim()) }
             }
         }
+    }
+
+    /**
+     * Splits an SQL expression on a whole-word keyword (such as AND or OR) strictly outside quoted string literals and parentheses.
+     */
+    private fun splitOutsideQuotes(str: String, keyword: String): List<String> {
+        val parts = mutableListOf<String>()
+        var depth = 0
+        var inSingle = false
+        var inDouble = false
+        var lastSplit = 0
+        var i = 0
+        val kwLen = keyword.length
+
+        while (i < str.length) {
+            val c = str[i]
+            val prev = if (i > 0) str[i - 1] else '\u0000'
+            when {
+                c == '\'' && !inDouble && prev != '\\' -> inSingle = !inSingle
+                c == '"' && !inSingle && prev != '\\' -> inDouble = !inDouble
+                !inSingle && !inDouble && c == '(' -> depth++
+                !inSingle && !inDouble && c == ')' -> depth = (depth - 1).coerceAtLeast(0)
+                !inSingle && !inDouble && depth == 0 && i + kwLen <= str.length -> {
+                    val regionMatches = str.regionMatches(i, keyword, 0, kwLen, ignoreCase = true)
+                    val beforeOk = i == 0 || str[i - 1].isWhitespace()
+                    val afterOk = i + kwLen == str.length || str[i + kwLen].isWhitespace()
+                    if (regionMatches && beforeOk && afterOk) {
+                        parts.add(str.substring(lastSplit, i))
+                        i += kwLen
+                        lastSplit = i
+                        continue
+                    }
+                }
+            }
+            i++
+        }
+        if (lastSplit <= str.length) {
+            parts.add(str.substring(lastSplit))
+        }
+        return parts
     }
 
     private fun substringBeforeIgnoreCase(s: String, delimiter: String): String {
@@ -274,8 +319,8 @@ object DataFrameSqlEngine {
             val colIdx = df.getColumnIndex(leftPart)
             if (colIdx < 0) throw IllegalArgumentException("Unknown column '$leftPart' in WHERE clause.")
             val cellVal = row.getOrNull(colIdx) ?: return false
-            val inValues = (if (delim.endsWith("(")) rightPart.removeSuffix(")") else rightPart.removeSurrounding("(", ")"))
-                .split(",")
+            val rawInContent = if (delim.endsWith("(")) rightPart.removeSuffix(")") else rightPart.removeSurrounding("(", ")")
+            val inValues = splitCommasTopLevel(rawInContent)
                 .map { it.trim().removeSurrounding("'", "'").removeSurrounding("\"", "\"") }
             return inValues.any { it.equals(cellVal.toString(), ignoreCase = true) }
         }
@@ -289,7 +334,7 @@ object DataFrameSqlEngine {
             cond.contains("<") -> "<"
             cond.contains("=") -> "="
             cond.contains(" LIKE ", ignoreCase = true) -> "LIKE"
-            else -> return true
+            else -> throw IllegalArgumentException("Unsupported or invalid WHERE condition: '$cond'")
         }
 
         val leftPart = if (op == "LIKE") substringBeforeIgnoreCase(cond, " LIKE ").trim() else cond.substringBefore(op).trim()
@@ -311,10 +356,18 @@ object DataFrameSqlEngine {
             ">=" -> if (numCell != null && numRight != null) numCell >= numRight else cellStr >= rightPart
             "<=" -> if (numCell != null && numRight != null) numCell <= numRight else cellStr <= rightPart
             "LIKE" -> {
-                val pattern = rightPart.replace("%", ".*").replace("_", ".")
-                cellStr.matches(Regex(pattern, RegexOption.IGNORE_CASE))
+                val pattern = buildString {
+                    for (ch in rightPart) {
+                        when (ch) {
+                            '%' -> append(".*")
+                            '_' -> append('.')
+                            else -> append(Regex.escape(ch.toString()))
+                        }
+                    }
+                }
+                cellStr.matches(Regex(pattern, setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)))
             }
-            else -> true
+            else -> false
         }
     }
 
@@ -392,7 +445,9 @@ object DataFrameSqlEngine {
     private fun evaluateGlobalAggregate(
         df: DataFrame,
         rows: List<List<Any?>>,
-        items: List<SelectItem>
+        items: List<SelectItem>,
+        orderByClause: String? = null,
+        limitClause: String? = null
     ): DataFrame {
         val resultCols = items.map { item ->
             val cat = if (item.aggFunction == "COUNT") DataTypeCategory.INTEGER else DataTypeCategory.FLOAT
@@ -401,7 +456,17 @@ object DataFrameSqlEngine {
         val singleRow = items.map { item ->
             if (item.isAggregate) computeAggregate(df, rows, item.aggFunction!!, item.aggTarget!!) else null
         }
-        return DataFrame(name = "${df.name}_agg", columns = resultCols, rows = listOf(singleRow))
+        var resultRows = listOf(singleRow)
+        if (!orderByClause.isNullOrBlank()) {
+            resultRows = sortRows(resultCols, resultRows, orderByClause)
+        }
+        if (!limitClause.isNullOrBlank()) {
+            val limitParts = limitClause.split(Regex("\\s+OFFSET\\s+|\\s*,\\s*", RegexOption.IGNORE_CASE))
+            val limitNum = limitParts[0].trim().toIntOrNull() ?: 100
+            val offsetNum = if (limitParts.size > 1) limitParts[1].trim().toIntOrNull() ?: 0 else 0
+            resultRows = resultRows.drop(offsetNum).take(limitNum)
+        }
+        return DataFrame(name = "${df.name}_agg", columns = resultCols, rows = resultRows)
     }
 
     private fun computeAggregate(df: DataFrame, rows: List<List<Any?>>, func: String, target: String): Any? {
@@ -428,8 +493,8 @@ object DataFrameSqlEngine {
         val parts = orderByClause.split(",").map { it.trim() }
         var sorted = rows
         for (part in parts.reversed()) {
-            val isDesc = part.endsWith("DESC", ignoreCase = true)
-            val colName = part.replace("ASC", "", ignoreCase = true).replace("DESC", "", ignoreCase = true).trim()
+            val isDesc = Regex("\\s+DESC\\s*$", RegexOption.IGNORE_CASE).containsMatchIn(part)
+            val colName = part.replace(Regex("\\s+(?:ASC|DESC)\\s*$", RegexOption.IGNORE_CASE), "").trim()
             val colIdx = cols.indexOfFirst { it.name.equals(colName, ignoreCase = true) }
             if (colIdx >= 0) {
                 sorted = sorted.sortedWith(Comparator { r1, r2 ->
@@ -450,8 +515,29 @@ object DataFrameSqlEngine {
     }
 
     private fun findKeyword(sql: String, keyword: String): Int? {
-        val regex = Regex("\\b$keyword\\b", RegexOption.IGNORE_CASE)
-        val match = regex.find(sql)
-        return match?.range?.first
+        var depth = 0
+        var inSingle = false
+        var inDouble = false
+        var i = 0
+        val kwLen = keyword.length
+
+        while (i <= sql.length - kwLen) {
+            val c = sql[i]
+            val prev = if (i > 0) sql[i - 1] else '\u0000'
+            when {
+                c == '\'' && !inDouble && prev != '\\' -> inSingle = !inSingle
+                c == '"' && !inSingle && prev != '\\' -> inDouble = !inDouble
+                !inSingle && !inDouble && c == '(' -> depth++
+                !inSingle && !inDouble && c == ')' -> depth = (depth - 1).coerceAtLeast(0)
+                !inSingle && !inDouble && depth == 0 -> {
+                    val matches = sql.regionMatches(i, keyword, 0, kwLen, ignoreCase = true)
+                    val beforeOk = i == 0 || (!sql[i - 1].isLetterOrDigit() && sql[i - 1] != '_')
+                    val afterOk = i + kwLen == sql.length || (!sql[i + kwLen].isLetterOrDigit() && sql[i + kwLen] != '_')
+                    if (matches && beforeOk && afterOk) return i
+                }
+            }
+            i++
+        }
+        return null
     }
 }

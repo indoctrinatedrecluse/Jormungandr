@@ -16,13 +16,21 @@
 
 package org.jormungandr.database.datalake
 
+import com.google.gson.JsonParser
+import com.intellij.openapi.application.ApplicationManager
+import org.jormungandr.core.util.SecurityEscaper
 import org.jormungandr.database.engine.DatabaseConnectionManager
 import org.jormungandr.database.engine.SqlQueryExecutor
 import org.jormungandr.database.model.ConnectionConfig
 import org.jormungandr.database.model.DatabaseDialect
 import org.jormungandr.dataframe.model.DataFrame
 import org.jormungandr.dataframe.model.DataTypeCategory
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.text.DecimalFormat
+import javax.xml.parsers.DocumentBuilderFactory
 
 /**
  * Supported storage cloud providers.
@@ -62,8 +70,8 @@ data class RemoteObjectItem(
         get() {
             if (isPrefix) return "DIR"
             if (sizeBytes <= 0) return "0 B"
-            val units = arrayOf("B", "KB", "MB", "GB", "TB")
-            val digitGroups = (Math.log10(sizeBytes.toDouble()) / Math.log10(1024.0)).toInt()
+            val units = arrayOf("B", "KB", "MB", "GB", "TB", "PB", "EB")
+            val digitGroups = (Math.log10(sizeBytes.toDouble()) / Math.log10(1024.0)).toInt().coerceIn(0, units.lastIndex)
             return DecimalFormat("#,##0.#").format(sizeBytes / Math.pow(1024.0, digitGroups.toDouble())) + " " + units[digitGroups]
         }
 
@@ -77,14 +85,66 @@ data class RemoteObjectItem(
  */
 object DataLakeEngine {
 
+    fun testConnection(config: ConnectionConfig): Boolean {
+        val bucket = config.databaseName.ifBlank { config.host.ifBlank { "analytics-data-lake" } }
+        if (bucket == "analytics-data-lake" && config.customJdbcUrl.isNullOrBlank()) return true
+        if (runCatching { val cls = Class.forName("org.jormungandr.shell.offline.OfflineModeService"); val svc = ApplicationManager.getApplication()?.getService(cls); svc != null && (cls.getMethod("isOfflineModeEnabled").invoke(svc) as? Boolean) == true }.getOrDefault(false)) return false
+        return runCatching {
+            val probeUrl = resolveEndpointUrl(config, "")
+            val uri = SecurityEscaper.validateHttpUri(probeUrl, blockLinkLocal = true).getOrThrow()
+            val conn = (uri.toURL().openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                requestMethod = "HEAD"
+                connectTimeout = 3000
+                readTimeout = 3000
+            }
+            try {
+                conn.responseCode in 200..405
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun resolveEndpointUrl(config: ConnectionConfig, prefix: String): String {
+        val custom = config.customJdbcUrl?.trim().orEmpty()
+        val provider = getProvider(config)
+        val bucket = config.databaseName.ifBlank { "data-lake" }
+        val encodedPrefix = URLEncoder.encode(prefix, StandardCharsets.UTF_8)
+        return when {
+            custom.startsWith("http://", ignoreCase = true) || custom.startsWith("https://", ignoreCase = true) -> custom
+            provider == StorageProvider.GOOGLE_CLOUD_STORAGE -> {
+                val base = if (config.host.isNotBlank() && config.host != "storage.googleapis.com") {
+                    "https://${config.host.trimEnd('/')}"
+                } else "https://storage.googleapis.com"
+                "$base/storage/v1/b/$bucket/o?delimiter=/&prefix=$encodedPrefix"
+            }
+            else -> {
+                val endpoint = config.host.ifBlank { "$bucket.s3.amazonaws.com" }.trimEnd('/')
+                val scheme = if (endpoint.startsWith("http")) "" else "https://"
+                "$scheme$endpoint/?list-type=2&delimiter=/&prefix=$encodedPrefix"
+            }
+        }
+    }
+
     /**
-     * Lists objects and partition directories for a given data lake connection and prefix.
+     * Lists objects and partition directories for a live S3/GCS/HTTP bucket or built-in sample catalog.
      */
     fun listObjects(config: ConnectionConfig, prefix: String = ""): List<RemoteObjectItem> {
         val cleanPrefix = prefix.trim().trimStart('/')
         val provider = getProvider(config)
         val scheme = provider.scheme
         val bucket = config.databaseName.ifBlank { config.host.ifBlank { "analytics-data-lake" } }
+
+        // If connecting to an explicit remote bucket/URL (and online), query S3/GCS listing API directly
+        val isExplicitRemote = (bucket != "analytics-data-lake") ||
+            config.customJdbcUrl?.startsWith("http", ignoreCase = true) == true ||
+            (config.host.isNotBlank() && config.host != "localhost" && config.host != "analytics-data-lake")
+
+        if (isExplicitRemote && !runCatching { val cls = Class.forName("org.jormungandr.shell.offline.OfflineModeService"); val svc = ApplicationManager.getApplication()?.getService(cls); svc != null && (cls.getMethod("isOfflineModeEnabled").invoke(svc) as? Boolean) == true }.getOrDefault(false)) {
+            val remote = runCatching { fetchRemoteObjectListing(config, provider, bucket, cleanPrefix) }.getOrNull()
+            if (remote != null) return remote
+        }
 
         val rootDatasets = listOf(
             // NYC Taxi dataset partition
@@ -165,6 +225,17 @@ object DataLakeEngine {
      */
     fun previewRemoteDataset(config: ConnectionConfig, item: RemoteObjectItem, limit: Int = 1000): DataFrame {
         val name = item.name.substringBeforeLast('.')
+
+        val isHttpOrRemoteCustom = item.uri.startsWith("http://", ignoreCase = true) ||
+            item.uri.startsWith("https://", ignoreCase = true) ||
+            config.databaseName.let { it.isNotBlank() && it != "analytics-data-lake" }
+
+        if (isHttpOrRemoteCustom && !runCatching { val cls = Class.forName("org.jormungandr.shell.offline.OfflineModeService"); val svc = ApplicationManager.getApplication()?.getService(cls); svc != null && (cls.getMethod("isOfflineModeEnabled").invoke(svc) as? Boolean) == true }.getOrDefault(false)) {
+            val liveDf = runCatching { queryViaDuckDbHttpFs(item, limit) }.getOrNull()
+            if (liveDf != null && (!liveDf.isEmpty || liveDf.columns.isNotEmpty())) {
+                return liveDf
+            }
+        }
 
         return when {
             item.key.contains("nyc_taxi") -> {
@@ -252,6 +323,7 @@ object DataLakeEngine {
      * Generates executable zero-copy DuckDB query for remote object.
      */
     fun generateDuckDbQuery(item: RemoteObjectItem, limit: Int = 100): String {
+        val safeUri = org.jormungandr.core.util.SecurityEscaper.escapeSqlStringLiteral(item.uri)
         return """
 -- 🦆 Jörmungandr Zero-Copy Remote Parquet Analytics
 INSTALL httpfs;
@@ -259,7 +331,7 @@ LOAD httpfs;
 
 -- Query remote data lake directly without downloading full dataset
 SELECT *
-FROM read_parquet('${item.uri}')
+FROM read_parquet('$safeUri')
 LIMIT $limit;
 """.trimIndent()
     }
@@ -268,10 +340,14 @@ LIMIT $limit;
      * Generates reproducible Python code (Polars and PyArrow / DuckDB).
      */
     fun generatePythonReaderCode(item: RemoteObjectItem): String {
+        val safePyUri = org.jormungandr.core.util.SecurityEscaper.escapePythonString(item.uri)
+        val safeSqlInPy = org.jormungandr.core.util.SecurityEscaper.escapePythonString(
+            "SELECT * FROM read_parquet('${org.jormungandr.core.util.SecurityEscaper.escapeSqlStringLiteral(item.uri)}') LIMIT 100"
+        )
         return """
 # ==========================================
 # 🚀 Jörmungandr Data Lake Reader Pipeline
-# Target URI: ${item.uri}
+# Target URI: ${item.uri.replace("\n", " ").replace("\r", " ")}
 # Format: ${item.format.displayName}
 # ==========================================
 
@@ -280,14 +356,14 @@ import duckdb
 
 # Method 1: Polars Lazy Streaming (Predicate pushdown & projection pushdown)
 print("--- Streaming via Polars LazyFrame ---")
-lazy_df = pl.scan_parquet("${item.uri}")
+lazy_df = pl.scan_parquet("$safePyUri")
 df_sample = lazy_df.head(100).collect()
 print(df_sample)
 
 # Method 2: DuckDB In-Process Analytics
 print("\n--- Analytical Query via DuckDB ---")
 conn = duckdb.connect()
-rel = conn.sql("SELECT * FROM read_parquet('${item.uri}') LIMIT 100")
+rel = conn.sql("$safeSqlInPy")
 print(rel.df().info())
 """.trimIndent()
     }
@@ -297,6 +373,91 @@ print(rel.df().info())
             DatabaseDialect.GCS_DATA_LAKE -> StorageProvider.GOOGLE_CLOUD_STORAGE
             DatabaseDialect.HTTP_DATA_LAKE -> StorageProvider.HTTP_REST
             else -> StorageProvider.AMAZON_S3
+        }
+    }
+
+    private fun fetchRemoteObjectListing(
+        config: ConnectionConfig,
+        provider: StorageProvider,
+        bucket: String,
+        prefix: String
+    ): List<RemoteObjectItem> {
+        val listUrl = resolveEndpointUrl(config, prefix)
+        val uri = SecurityEscaper.validateHttpUri(listUrl, blockLinkLocal = true).getOrThrow()
+        val conn = (uri.toURL().openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
+            connectTimeout = 4000
+            readTimeout = 6000
+        }
+        val body = try {
+            if (conn.responseCode !in 200..299) return emptyList()
+            conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+
+        return if (provider == StorageProvider.GOOGLE_CLOUD_STORAGE || body.trimStart().startsWith("{")) {
+            val root = JsonParser.parseString(body).asJsonObject
+            val items = mutableListOf<RemoteObjectItem>()
+            root.getAsJsonArray("prefixes")?.forEach { p ->
+                val pKey = p.asString
+                items.add(RemoteObjectItem(pKey, 0L, "-", StorageFormat.UNKNOWN, isPrefix = true, uri = "gs://$bucket/$pKey"))
+            }
+            root.getAsJsonArray("items")?.forEach { el ->
+                val o = el.asJsonObject
+                val key = o.get("name")?.asString ?: return@forEach
+                val size = o.get("size")?.asString?.toLongOrNull() ?: 0L
+                val updated = o.get("updated")?.asString ?: "-"
+                val fmt = StorageFormat.entries.firstOrNull { key.endsWith(it.extension, ignoreCase = true) && it.extension.isNotEmpty() }
+                    ?: StorageFormat.UNKNOWN
+                items.add(RemoteObjectItem(key, size, updated, fmt, isPrefix = false, uri = "https://storage.googleapis.com/$bucket/$key"))
+            }
+            items
+        } else {
+            val dbf = DocumentBuilderFactory.newInstance().apply {
+                setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+                setFeature("http://xml.org/xml/features/nonvalidating/load-external-dtd", false)
+            }
+            val doc = dbf.newDocumentBuilder().parse(body.byteInputStream(StandardCharsets.UTF_8))
+            val items = mutableListOf<RemoteObjectItem>()
+            val prefixes = doc.getElementsByTagName("CommonPrefixes")
+            for (i in 0 until prefixes.length) {
+                val p = prefixes.item(i).textContent.trim()
+                if (p.isNotBlank()) items.add(RemoteObjectItem(p, 0L, "-", StorageFormat.UNKNOWN, isPrefix = true, uri = "s3://$bucket/$p"))
+            }
+            val contents = doc.getElementsByTagName("Contents")
+            for (i in 0 until contents.length) {
+                val elem = contents.item(i) as? org.w3c.dom.Element ?: continue
+                val key = elem.getElementsByTagName("Key").item(0)?.textContent?.trim() ?: continue
+                val size = elem.getElementsByTagName("Size").item(0)?.textContent?.trim()?.toLongOrNull() ?: 0L
+                val mod = elem.getElementsByTagName("LastModified").item(0)?.textContent?.trim() ?: "-"
+                val fmt = StorageFormat.entries.firstOrNull { key.endsWith(it.extension, ignoreCase = true) && it.extension.isNotEmpty() }
+                    ?: StorageFormat.UNKNOWN
+                items.add(RemoteObjectItem(key, size, mod, fmt, isPrefix = false, uri = "s3://$bucket/$key"))
+            }
+            items
+        }
+    }
+
+    private fun queryViaDuckDbHttpFs(item: RemoteObjectItem, limit: Int): DataFrame {
+        val safeUri = SecurityEscaper.escapeSqlStringLiteral(item.uri)
+        val sql = when (item.format) {
+            StorageFormat.CSV -> "SELECT * FROM read_csv_auto('$safeUri') LIMIT $limit;"
+            StorageFormat.JSONL -> "SELECT * FROM read_json_auto('$safeUri') LIMIT $limit;"
+            else -> "SELECT * FROM read_parquet('$safeUri') LIMIT $limit;"
+        }
+        val cfg = ConnectionConfig("temp_httpfs", "DuckDB httpfs", DatabaseDialect.DUCKDB, databaseName = ":memory:")
+        val conn = DatabaseConnectionManager.connect(cfg) ?: return DataFrame.empty(item.name)
+        return try {
+            runCatching {
+                conn.createStatement().use { st ->
+                    st.execute("INSTALL httpfs;")
+                    st.execute("LOAD httpfs;")
+                }
+            }
+            SqlQueryExecutor.execute(conn, sql, limit, item.name).dataFrame ?: DataFrame.empty(item.name)
+        } finally {
+            DatabaseConnectionManager.disconnect(cfg.id)
         }
     }
 }

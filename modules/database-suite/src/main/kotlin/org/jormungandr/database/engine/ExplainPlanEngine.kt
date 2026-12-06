@@ -61,8 +61,14 @@ object ExplainPlanEngine {
 
         try {
             connection.createStatement().use { stmt ->
-                stmt.executeQuery(explainQuery).use { rs ->
-                    val meta = rs.metaData
+                val rs = if (dialect == DatabaseDialect.ORACLE_PLSQL) {
+                    stmt.execute(explainQuery)
+                    stmt.executeQuery("SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY())")
+                } else {
+                    stmt.executeQuery(explainQuery)
+                }
+                rs.use { resultSet ->
+                    val meta = resultSet.metaData
                     val colCount = meta.columnCount
 
                     when (dialect) {
@@ -70,10 +76,10 @@ object ExplainPlanEngine {
                             val nodeMap = mutableMapOf<Int, ExplainPlanNode>()
                             val parentMap = mutableMapOf<Int, Int>()
 
-                            while (rs.next()) {
-                                val id = rs.getInt(1)
-                                val parent = rs.getInt(2)
-                                val detail = rs.getString(4) ?: ""
+                            while (resultSet.next()) {
+                                val id = resultSet.getInt(1)
+                                val parent = resultSet.getInt(2)
+                                val detail = resultSet.getString(4) ?: ""
                                 rawLines.add("[$id -> $parent] $detail")
 
                                 val isWarning = detail.contains("SCAN", ignoreCase = true) &&
@@ -102,18 +108,20 @@ object ExplainPlanEngine {
                         }
                         else -> {
                             val collectedLines = mutableListOf<String>()
-                            while (rs.next()) {
-                                val line = (1..colCount).joinToString(" | ") { i -> rs.getString(i) ?: "" }
+                            while (resultSet.next()) {
+                                val line = (1..colCount).joinToString(" | ") { i -> resultSet.getString(i) ?: "" }
                                 rawLines.add(line)
-                                if (line.isNotBlank()) collectedLines.add(line)
+                                if (line.isNotBlank()) collectedLines.addAll(line.lines().filter { it.isNotBlank() })
                             }
 
                             var counter = 1
                             val stack = mutableListOf<Pair<Int, ExplainPlanNode>>()
 
                             for (line in collectedLines) {
-                                val indent = line.takeWhile { it == ' ' || it == '\t' || it == '|' || it == '-' || it == '>' }.length
-                                val isWarning = (line.contains("SCAN", ignoreCase = true) || line.contains("Seq Scan", ignoreCase = true)) &&
+                                val indent = line.takeWhile { it == ' ' || it == '\t' || it == '|' || it == '-' || it == '>' || it == '┌' || it == '│' || it == '└' }.length
+                                val isWarning = (line.contains("SCAN", ignoreCase = true) ||
+                                        line.contains("Seq Scan", ignoreCase = true) ||
+                                        line.contains("TABLE ACCESS FULL", ignoreCase = true)) &&
                                         !line.contains("Index", ignoreCase = true)
                                 val title = extractOperationTitle(line)
                                 val opType = detectOperatorType(line)

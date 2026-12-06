@@ -40,7 +40,7 @@ import javax.swing.table.DefaultTableModel
 class StreamingTimeseriesStudioPanel(
     private val project: Project? = null,
     private val onDataFrameFrozen: ((DataFrame) -> Unit)? = null
-) : JPanel(BorderLayout()) {
+) : JPanel(BorderLayout()), com.intellij.openapi.Disposable {
 
     val engine = StreamingDataEngine()
 
@@ -218,10 +218,6 @@ class StreamingTimeseriesStudioPanel(
             .replace("}", "\n}")
     }
 
-    fun dispose() {
-        engine.stopStream()
-    }
-
     private inner class StreamingTimeseriesChartCanvas : JPanel() {
         private val colors = listOf(
             Color(59, 130, 246), // Blue
@@ -301,5 +297,9 @@ class StreamingTimeseriesStudioPanel(
                 g2.drawString(legendStr, 60 + idx * 160, 18)
             }
         }
+    }
+
+    override fun dispose() {
+        runCatching { engine.stopStream() }
     }
 }

@@ -18,6 +18,8 @@ package org.jormungandr.core.license
 
 import com.google.gson.Gson
 import com.google.gson.JsonObject
+import com.intellij.openapi.application.ApplicationInfo
+import java.io.Closeable
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -26,19 +28,66 @@ import java.time.Duration
 import java.time.Instant
 
 /**
+ * Exception indicating the Licensor server explicitly rejected a license (HTTP 4xx).
+ */
+class LicenseRejectedException(message: String) : IllegalStateException(message)
+
+/**
  * High-performance REST client for the centralized Licensor service.
- * Base URL: https://licensor-h5zdysrkqa-uc.a.run.app
  */
 class LicensorApiClient(
     val baseUrl: String = "https://licensor-h5zdysrkqa-uc.a.run.app",
     private val productId: String = "jormungandr"
-) {
+) : Closeable {
+
+    init {
+        val uri = URI.create(baseUrl)
+        val scheme = uri.scheme?.lowercase()
+        val host = uri.host?.lowercase() ?: ""
+        val isLocal = host == "localhost" || host == "127.0.0.1" || host == "::1"
+        require(scheme == "https" || (scheme == "http" && isLocal)) {
+            "Licensor baseUrl must use HTTPS (except localhost): $baseUrl"
+        }
+    }
 
     private val httpClient: HttpClient = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(6))
         .build()
 
     private val gson = Gson()
+
+    private fun resolvePlatformString(): String {
+        val os = System.getProperty("os.name", "unknown").lowercase()
+        val arch = System.getProperty("os.arch", "amd64").lowercase()
+        val osToken = when {
+            os.contains("win") -> "windows"
+            os.contains("mac") || os.contains("darwin") -> "macos"
+            else -> "linux"
+        }
+        return "$osToken-$arch"
+    }
+
+    private fun resolveAppVersion(): String {
+        return runCatching {
+            ApplicationInfo.getInstance()?.fullVersion
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "1.7.0"
+    }
+
+    private fun parseJsonObject(body: String?): JsonObject? {
+        if (body.isNullOrBlank()) return null
+        return runCatching {
+            gson.fromJson(body, JsonObject::class.java)
+        }.getOrNull()
+    }
+
+    private fun JsonObject.optString(key: String): String? =
+        get(key)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString
+
+    private fun JsonObject.optBoolean(key: String): Boolean? =
+        get(key)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asBoolean
+
+    private fun JsonObject.optInt(key: String): Int? =
+        get(key)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asInt
 
     /**
      * Checks if the online Licensor service is reachable and healthy.
@@ -57,7 +106,6 @@ class LicensorApiClient(
 
     /**
      * Activates a license key for this machine HWID.
-     * For ADM- licenses, username/password can be blank.
      */
     fun activate(
         licenseKey: String,
@@ -80,9 +128,9 @@ class LicensorApiClient(
                 addProperty("password", effPassword)
             }
             addProperty("hwid", hwid)
-            addProperty("machine_name", System.getenv("COMPUTERNAME") ?: "Workstation")
-            addProperty("platform", "windows-amd64")
-            addProperty("app_version", "1.0.0")
+            addProperty("machine_name", System.getenv("COMPUTERNAME") ?: System.getenv("HOSTNAME") ?: "Workstation")
+            addProperty("platform", resolvePlatformString())
+            addProperty("app_version", resolveAppVersion())
         }
 
         return runCatching {
@@ -97,12 +145,16 @@ class LicensorApiClient(
             val body = resp.body()
 
             if (resp.statusCode() == 200) {
-                val json = gson.fromJson(body, JsonObject::class.java)
-                val statusStr = json.get("status")?.asString ?: "active"
-                val expiresAtStr = json.get("expires_at")?.takeIf { !it.isJsonNull }?.asString
+                val json = parseJsonObject(body) ?: throw IllegalStateException("Invalid JSON response from server")
+                val statusStr = json.optString("status") ?: "unknown"
+                if (!statusStr.equals("active", ignoreCase = true)) {
+                    throw LicenseRejectedException(json.optString("message") ?: "License status is '$statusStr'")
+                }
+                val expiresAtStr = json.optString("expires_at")
                 val expiresAtMillis = expiresAtStr?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
+                val graceDays = json.optInt("grace_days_left")
 
-                val licenseInfo = LicenseInfo(
+                LicenseInfo(
                     licenseKey = trimmedKey,
                     licenseType = type,
                     username = effUsername,
@@ -110,15 +162,17 @@ class LicensorApiClient(
                     status = LicenseStatus.ACTIVE,
                     activatedAt = System.currentTimeMillis(),
                     expiresAt = expiresAtMillis,
-                    trialDaysRemaining = 60,
+                    trialDaysRemaining = 0,
+                    graceDaysLeft = graceDays,
                     isActivated = true,
-                    message = json.get("message")?.asString ?: "Machine activated successfully"
+                    message = json.optString("message") ?: "Machine activated successfully"
                 )
-                licenseInfo
             } else {
-                val errorMsg = runCatching {
-                    gson.fromJson(body, JsonObject::class.java).get("error")?.asString
-                }.getOrNull() ?: "Activation failed with HTTP ${resp.statusCode()}"
+                val errorMsg = parseJsonObject(body)?.optString("error")
+                    ?: "Activation failed with HTTP ${resp.statusCode()}"
+                if (resp.statusCode() in 400..499) {
+                    throw LicenseRejectedException(errorMsg)
+                }
                 throw IllegalArgumentException(errorMsg)
             }
         }
@@ -156,13 +210,13 @@ class LicensorApiClient(
             val body = resp.body()
 
             if (resp.statusCode() == 200) {
-                val json = gson.fromJson(body, JsonObject::class.java)
-                val isValid = json.get("valid")?.asBoolean ?: false
-                val statusStr = json.get("status")?.asString ?: "unknown"
-                val message = json.get("message")?.asString ?: ""
-                val expiresAtStr = json.get("expires_at")?.takeIf { !it.isJsonNull }?.asString
+                val json = parseJsonObject(body) ?: throw IllegalStateException("Invalid JSON response from server")
+                val isValid = json.optBoolean("valid") ?: false
+                val statusStr = json.optString("status") ?: "unknown"
+                val message = json.optString("message") ?: ""
+                val expiresAtStr = json.optString("expires_at")
                 val expiresAtMillis = expiresAtStr?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
-                val graceDays = json.get("grace_days_left")?.takeIf { !it.isJsonNull }?.asInt
+                val graceDays = json.optInt("grace_days_left")
 
                 if (isValid) {
                     LicenseInfo(
@@ -173,13 +227,13 @@ class LicensorApiClient(
                         status = LicenseStatus.ACTIVE,
                         activatedAt = System.currentTimeMillis(),
                         expiresAt = expiresAtMillis,
-                        trialDaysRemaining = 60,
+                        trialDaysRemaining = 0,
                         graceDaysLeft = graceDays,
                         isActivated = true,
                         message = message
                     )
                 } else {
-                    val status = when (statusStr) {
+                    val status = when (statusStr.lowercase()) {
                         "expired" -> LicenseStatus.EXPIRED
                         "suspended" -> LicenseStatus.SUSPENDED
                         "revoked" -> LicenseStatus.REVOKED
@@ -199,9 +253,11 @@ class LicensorApiClient(
                     )
                 }
             } else {
-                val errorMsg = runCatching {
-                    gson.fromJson(body, JsonObject::class.java).get("error")?.asString
-                }.getOrNull() ?: "Validation failed (HTTP ${resp.statusCode()})"
+                val errorMsg = parseJsonObject(body)?.optString("error")
+                    ?: "Validation failed (HTTP ${resp.statusCode()})"
+                if (resp.statusCode() in 400..499) {
+                    throw LicenseRejectedException(errorMsg)
+                }
                 throw IllegalStateException(errorMsg)
             }
         }
@@ -242,11 +298,14 @@ class LicensorApiClient(
             if (resp.statusCode() == 200) {
                 Unit
             } else {
-                val errorMsg = runCatching {
-                    gson.fromJson(resp.body(), JsonObject::class.java).get("error")?.asString
-                }.getOrNull() ?: "Deactivation failed (HTTP ${resp.statusCode()})"
+                val errorMsg = parseJsonObject(resp.body())?.optString("error")
+                    ?: "Deactivation failed (HTTP ${resp.statusCode()})"
                 throw IllegalStateException(errorMsg)
             }
         }
+    }
+
+    override fun close() {
+        runCatching { httpClient.close() }
     }
 }

@@ -111,4 +111,51 @@ class ModelCheckpointInspectorTest {
         val onnxResult = ModelCheckpointInspector.inspectFile(onnxFile)
         assertEquals(CheckpointFormat.ONNX, onnxResult.format)
     }
+
+    @Test
+    fun testRealOnnxProtobufAndHdf5Inspection(@TempDir tempDir: Path) {
+        // Minimal valid ONNX ModelProto: ir_version=8, producer_name="jormungandr-test",
+        // graph.initializer TensorProto(dims=[2,3], data_type=FLOAT(1), name="fc.weight")
+        fun varint(v: Int): ByteArray {
+            val out = java.io.ByteArrayOutputStream()
+            var x = v
+            while (true) {
+                if ((x and 0x7F.inv()) == 0) { out.write(x); break }
+                out.write((x and 0x7F) or 0x80); x = x ushr 7
+            }
+            return out.toByteArray()
+        }
+        fun ldField(fieldNum: Int, data: ByteArray): ByteArray =
+            varint((fieldNum shl 3) or 2) + varint(data.size) + data
+
+        val tensorProto = varint((1 shl 3) or 0) + varint(2) +
+                varint((1 shl 3) or 0) + varint(3) +
+                varint((2 shl 3) or 0) + varint(1) +
+                ldField(8, "fc.weight".toByteArray(Charsets.UTF_8))
+        val graphProto = ldField(2, "test_graph".toByteArray(Charsets.UTF_8)) + ldField(5, tensorProto)
+        val modelProto = varint((1 shl 3) or 0) + varint(8) +
+                ldField(2, "jormungandr-test".toByteArray(Charsets.UTF_8)) +
+                ldField(7, graphProto)
+
+        val onnxFile = tempDir.resolve("real_model.onnx").toFile()
+        onnxFile.writeBytes(modelProto)
+        val onnxParsed = ModelCheckpointInspector.inspectFile(onnxFile)
+        assertEquals(CheckpointFormat.ONNX, onnxParsed.format)
+        assertEquals("jormungandr-test", onnxParsed.metadata["producer_name"])
+        assertEquals(1, onnxParsed.tensors.size)
+        assertEquals("fc.weight", onnxParsed.tensors[0].name)
+        assertEquals(listOf(2L, 3L), onnxParsed.tensors[0].shape)
+        assertEquals(6L, onnxParsed.totalParameters)
+
+        // Minimal HDF5 file with superblock signature + embedded Keras JSON topology
+        val h5File = tempDir.resolve("keras_mlp.h5").toFile()
+        val kerasJson = """{"class_name":"Sequential","config":{"layers":[{"class_name":"Dense","config":{"name":"dense_0","units":64,"dtype":"float32"}}]}}"""
+        val h5Header = byteArrayOf(0x89.toByte(), 0x48, 0x44, 0x46, 0x0D, 0x0A, 0x1A, 0x0A, 0x02)
+        h5File.writeBytes(h5Header + ByteArray(96) + kerasJson.toByteArray(Charsets.UTF_8))
+        val h5Parsed = ModelCheckpointInspector.inspectFile(h5File)
+        assertEquals(CheckpointFormat.KERAS_HDF5, h5Parsed.format)
+        assertEquals("Sequential", h5Parsed.metadata["keras_class"])
+        assertEquals(1, h5Parsed.tensors.size)
+        assertTrue(h5Parsed.tensors[0].name.contains("dense_0"))
+    }
 }

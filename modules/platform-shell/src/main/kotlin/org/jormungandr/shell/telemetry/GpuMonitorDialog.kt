@@ -178,7 +178,8 @@ class GpuMonitorDialog(project: Project?) : DialogWrapper(project) {
                     val history = telemetryService.getTelemetryHistory()
                     val sb = StringBuilder("timestamp_ms,gpu_name,gpu_compute_pct,vram_used_mb,vram_total_mb,vram_pct,ram_used_mb,ram_total_mb,temp_c\n")
                     history.forEach { s ->
-                        sb.append("${s.timestampMs},\"${s.gpuName}\",${s.gpuComputePercent},${s.vramUsedMb},${s.vramTotalMb},${String.format("%.2f", s.vramUsagePercent)},${s.systemRamUsedMb},${s.systemRamTotalMb},${s.gpuTemperatureCelsius}\n")
+                        val escapedName = org.jormungandr.core.util.SecurityEscaper.escapeCsvCell(s.gpuName)
+                        sb.append("${s.timestampMs},$escapedName,${s.gpuComputePercent},${s.vramUsedMb},${s.vramTotalMb},${String.format(java.util.Locale.ROOT, "%.2f", s.vramUsagePercent)},${s.systemRamUsedMb},${s.systemRamTotalMb},${s.gpuTemperatureCelsius}\n")
                     }
                     java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(java.awt.datatransfer.StringSelection(sb.toString()), null)
                     JOptionPane.showMessageDialog(contentPanel, "Exported ${history.size} historical telemetry records to clipboard as CSV!", "CSV Exported", JOptionPane.INFORMATION_MESSAGE)

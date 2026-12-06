@@ -1,5 +1,5 @@
 param(
-    [string]$Tag = "v1.6.0",
+    [string]$Tag = "v1.7.0",
     [string]$FromVersion = ""
 )
 
@@ -20,8 +20,17 @@ New-Item -ItemType Directory -Path $distDir -Force | Out-Null
 # 1. Modular Plugin Package
 Write-Host "Compiling plugins and preparing sandbox..." -ForegroundColor Yellow
 & "$ProjectRoot\gradlew.bat" prepareSandbox buildPlugin --no-daemon
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Gradle prepareSandbox buildPlugin failed with exit code $LASTEXITCODE!"
+}
 
-$pluginZip = Get-ChildItem -Path "$ProjectRoot\modules\platform-shell\build\distributions\*.zip" | Select-Object -First 1
+$cleanTagVer = $tag.TrimStart('v').TrimStart('V')
+$pluginZip = Get-ChildItem -Path "$ProjectRoot\modules\platform-shell\build\distributions\platform-shell-$cleanTagVer*.zip" -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (-not $pluginZip) {
+    $pluginZip = Get-ChildItem -Path "$ProjectRoot\modules\platform-shell\build\distributions\*.zip" |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+}
 if (-not $pluginZip) {
     Write-Error "Could not locate built plugin distribution zip!"
 }
@@ -32,7 +41,18 @@ $pluginSize = [math]::Round((Get-Item $destPlugin).Length / 1MB, 2)
 Write-Host "[OK] Packaged plugin: $destPlugin ($pluginSize MB)" -ForegroundColor Green
 
 # 2. Standalone Portable Distribution
-$ideaHome = Get-ChildItem -Path "$env:USERPROFILE\.gradle\caches\8.11.1\transforms\*\transformed\ideaIC-*-win" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+$platformVerMatch = "2024.3.2"
+$propsFile = Join-Path $ProjectRoot "gradle.properties"
+if (Test-Path $propsFile) {
+    $pvLine = Get-Content $propsFile | Where-Object { $_ -match '^platformVersion\s*=\s*(.+)$' } | Select-Object -First 1
+    if ($pvLine) { $platformVerMatch = $Matches[1].Trim() }
+}
+$ideaHome = Get-ChildItem -Path "$env:USERPROFILE\.gradle\caches\*\transforms\*\transformed\ideaIC-$platformVerMatch-win" -Directory -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (-not $ideaHome) {
+    $ideaHome = Get-ChildItem -Path "$env:USERPROFILE\.gradle\caches\*\transforms\*\transformed\ideaIC-*-win" -Directory -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+}
 $sandboxPlugins = Get-ChildItem -Path "$ProjectRoot\modules\platform-shell\build\idea-sandbox\IC-*\plugins" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
 
 if (-not $ideaHome -or -not $sandboxPlugins) {
@@ -81,15 +101,15 @@ Copy-Item -Path $updaterPs1 -Destination (Join-Path $stagingDir "bin\jormungandr
 
 Write-Host "Locating Python interpreter for distribution patching..." -ForegroundColor Yellow
 $pythonCandidates = @(
-    "C:\Users\RECLUSE\AppData\Local\Python\bin\python.exe",
     "${env:LOCALAPPDATA}\Python\bin\python.exe",
+    "${env:LOCALAPPDATA}\Programs\Python\Python315\python.exe",
     "${env:LOCALAPPDATA}\Programs\Python\Python314\python.exe",
     "${env:LOCALAPPDATA}\Programs\Python\Python313\python.exe",
     "${env:LOCALAPPDATA}\Programs\Python\Python312\python.exe",
     "${env:LOCALAPPDATA}\Programs\Python\Python311\python.exe",
     "${env:LOCALAPPDATA}\Programs\Python\Python310\python.exe",
-    "py.exe",
-    "python.exe"
+    "python.exe",
+    "py.exe"
 )
 $resolvedPython = $null
 foreach ($cand in $pythonCandidates) {
@@ -143,6 +163,9 @@ Write-Host "Compressing standalone portable package to $portableZip ($threadCoun
 
 # Archive from stagingRoot using fast_compress.py (7-Zip multithreading or buffered Python zipfile + SHA-256)
 & $resolvedPython "$ProjectRoot\tools\fast_compress.py" "$stagingRoot" "Jormungandr-$tag" "$portableZip" $threadCount
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "fast_compress.py failed with exit code $LASTEXITCODE!"
+}
 
 if (Test-Path $portableZip) {
     $zipSize = [math]::Round((Get-Item $portableZip).Length / 1MB, 2)
@@ -182,6 +205,9 @@ if (-not (Test-Path $baselineZip)) {
     Write-Host "Baseline archive for immediate previous version v$fromVer not found locally. Attempting to download from GitHub releases..." -ForegroundColor Yellow
     try {
         & gh release download "v$fromVer" --pattern "*windows-x64.zip" --dir $baselineDir
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "gh release download exited with code $LASTEXITCODE."
+        }
         $downloaded = Get-ChildItem -Path $baselineDir -Filter "*$fromVer*windows-x64.zip" | Select-Object -First 1
         if ($downloaded) {
             $baselineZip = $downloaded.FullName
@@ -194,6 +220,9 @@ if (-not (Test-Path $baselineZip)) {
 if (Test-Path $baselineZip) {
     Write-Host "Generating Smart Delta Patch against immediate previous version (v$fromVer -> v$toVer)..." -ForegroundColor Yellow
     & "$ProjectRoot\tools\generate_patch.ps1" -BaselineZip $baselineZip -TargetDir $stagingDir -FromVersion $fromVer -ToVersion $toVer -OutputDir $distDir
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "generate_patch.ps1 failed with exit code $LASTEXITCODE!"
+    }
 } else {
     Write-Error "CRITICAL: Delta patches must only be generated against the immediate previous version (v$fromVer)! Baseline archive not found."
 }
@@ -205,6 +234,9 @@ Copy-Item -Path $portableZip -Destination (Join-Path $baselineDir "Jormungandr-$
 Write-Host "Compiling Windows Installer executable (.exe)..." -ForegroundColor Yellow
 $installerVersion = $tag.TrimStart('v')
 & "$ProjectRoot\tools\build_installer.ps1" -SourceDir $stagingDir -Version $installerVersion -OutputDir $distDir
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "build_installer.ps1 failed with exit code $LASTEXITCODE!"
+}
 
 $installerExe = Join-Path $distDir "Jormungandr-Setup-v$installerVersion-x64.exe"
 if (Test-Path $installerExe) {

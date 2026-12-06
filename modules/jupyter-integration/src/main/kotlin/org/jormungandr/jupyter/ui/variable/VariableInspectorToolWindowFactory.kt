@@ -32,11 +32,12 @@ class VariableInspectorToolWindowFactory : ToolWindowFactory, DumbAware {
     override fun createToolWindowContent(project: Project, toolWindow: ToolWindow) {
         val panel = VariableInspectorPanel(project)
         val content = ContentFactory.getInstance().createContent(panel, "", false)
+        content.setDisposer(panel)
         toolWindow.contentManager.addContent(content)
     }
 }
 
-class VariableInspectorPanel(private val project: Project) : JPanel(BorderLayout()) {
+class VariableInspectorPanel(private val project: Project) : JPanel(BorderLayout()), com.intellij.openapi.Disposable {
 
     private val inspectorService = VariableInspectorService.getInstance(project)
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
@@ -54,7 +55,7 @@ class VariableInspectorPanel(private val project: Project) : JPanel(BorderLayout
         fillsViewportHeight = true
         rowHeight = 26
         setShowGrid(true)
-        gridColor = Color(238, 232, 213)
+        gridColor = com.intellij.ui.JBColor(Color(238, 232, 213), Color(60, 63, 65))
         selectionModel.selectionMode = ListSelectionModel.SINGLE_SELECTION
         setDefaultRenderer(Object::class.java, VariableCellRenderer())
     }
@@ -86,7 +87,7 @@ class VariableInspectorPanel(private val project: Project) : JPanel(BorderLayout
     }
 
     init {
-        background = Color(253, 246, 227) // Solarized Base3
+        background = com.intellij.ui.JBColor(Color(253, 246, 227), Color(30, 31, 34)) // Light Solarized / Darcula
         layout = BorderLayout(0, 4)
 
         // 1. Top Controls Bar
@@ -343,12 +344,20 @@ class VariableInspectorPanel(private val project: Project) : JPanel(BorderLayout
                         c.foreground = Color(42, 161, 152) // Solarized Cyan
                     }
                     else -> {
-                        c.foreground = Color(101, 123, 131) // Solarized Base00
+                        c.foreground = com.intellij.ui.JBColor(Color(101, 123, 131), Color(187, 194, 207))
                     }
                 }
-                c.background = if (row % 2 == 0) Color(253, 246, 227) else Color(238, 232, 213)
+                c.background = if (row % 2 == 0) {
+                    com.intellij.ui.JBColor(Color(253, 246, 227), Color(35, 37, 42))
+                } else {
+                    com.intellij.ui.JBColor(Color(238, 232, 213), Color(43, 45, 48))
+                }
             }
             return c
         }
+    }
+
+    override fun dispose() {
+        scope.cancel()
     }
 }

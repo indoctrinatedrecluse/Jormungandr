@@ -117,8 +117,12 @@ object DataScienceProjectScaffolder {
                 .directory(projectDir)
                 .redirectErrorStream(true)
                 .start()
+            val drainThread = Thread { runCatching { process.inputStream.bufferedReader().readText() } }.apply { isDaemon = true; start() }
             val finished = process.waitFor(10, TimeUnit.SECONDS)
-            if (finished && process.exitValue() == 0) {
+            if (!finished) {
+                process.destroyForcibly()
+            } else if (process.exitValue() == 0) {
+                drainThread.join(500)
                 LOG.info("Git repository initialized in ${projectDir.absolutePath}")
             }
         } catch (e: Exception) {
@@ -131,6 +135,7 @@ object DataScienceProjectScaffolder {
             val commands = when (envType) {
                 EnvironmentType.UV -> listOf("uv", "venv", ".venv")
                 EnvironmentType.VENV -> listOf("python", "-m", "venv", ".venv")
+                EnvironmentType.CONDA -> listOf("conda", "env", "create", "-f", "environment.yml", "--prefix", ".venv")
                 else -> return
             }
 
@@ -138,8 +143,12 @@ object DataScienceProjectScaffolder {
                 .directory(projectDir)
                 .redirectErrorStream(true)
                 .start()
+            val drainThread = Thread { runCatching { process.inputStream.bufferedReader().readText() } }.apply { isDaemon = true; start() }
             val finished = process.waitFor(15, TimeUnit.SECONDS)
-            if (finished && process.exitValue() == 0) {
+            if (!finished) {
+                process.destroyForcibly()
+            } else if (process.exitValue() == 0) {
+                drainThread.join(500)
                 LOG.info("Virtual environment successfully created in ${projectDir.absolutePath}/.venv")
             }
         } catch (e: Exception) {

@@ -42,7 +42,7 @@ import javax.swing.event.DocumentListener
 class DataFrameGridPanel(
     initialDataFrame: DataFrame = DataFrame.empty(),
     private var gridTheme: DataGridThemeTokens = JormungandrTheme.SOLARIZED_LIGHT.dataGrid
-) : JPanel(BorderLayout()) {
+) : JPanel(BorderLayout()), com.intellij.openapi.Disposable {
 
     private var rawDataFrame: DataFrame = initialDataFrame
     private val tableModel = DataFrameTableModel(initialDataFrame)
@@ -60,50 +60,35 @@ class DataFrameGridPanel(
     private var currentSortColumn: Int = -1
     private var currentSortAsc: Boolean = true
 
-    // Advanced features
-    private val chartView = DataFrameChartView(initialDataFrame)
-    private val interactivePlotStudio = DataFrameInteractivePlotStudio(initialDataFrame)
-    private val profilerView = ColumnProfilerPanel(initialDataFrame)
-    private val pivotView = PivotTablePanel(initialDataFrame, gridTheme)
-    private val sqlView = DataFrameSqlPanel(initialDataFrame, gridTheme)
-    private val prepStudioView = DataPrepStudioPanel(initialDataFrame, gridTheme) { transformedDf ->
-        dataFrame = transformedDf
-    }
-    private val copilotView = DataScienceCopilotPanel(
-        initialDataFrame,
-        onExecuteSql = { sql ->
-            val result = org.jormungandr.dataframe.sql.DataFrameSqlEngine.execute(dataFrame, sql)
-            if (result is org.jormungandr.dataframe.sql.SqlExecutionResult.Success) {
-                dataFrame = result.dataFrame
-            }
+    // Lazily instantiated secondary studio tabs to avoid allocating 15+ Swing components on EDT upfront
+    private var prepStudioView: DataPrepStudioPanel? = null
+    private var copilotView: DataScienceCopilotPanel? = null
+    private var mlStudioView: org.jormungandr.dataframe.ml.MlTrainingStudioPanel? = null
+    private var qualityStudioView: DataQualityStudioPanel? = null
+    private var chartView: DataFrameChartView? = null
+    private var interactivePlotStudio: DataFrameInteractivePlotStudio? = null
+    private var profilerView: ColumnProfilerPanel? = null
+    private var driftStudioView: org.jormungandr.dataframe.drift.DatasetDriftStudioPanel? = null
+    private var pivotView: PivotTablePanel? = null
+    private var sqlView: DataFrameSqlPanel? = null
+    private var geoSpatialView: org.jormungandr.dataframe.spatial.GeoSpatialStudioPanel? = null
+    private var dataContractView: org.jormungandr.dataframe.contract.DataContractStudioPanel? = null
+    private var syntheticDataView: org.jormungandr.dataframe.synthetic.SyntheticDataStudioPanel? = null
+    private var arrowFlightView: org.jormungandr.dataframe.arrow.ArrowFlightStudioPanel? = null
+    private var featureStoreView: org.jormungandr.dataframe.featurestore.FeatureStoreStudioPanel? = null
+    private val filterBuilder by lazy {
+        FilterBuilderPanel(dataFrame) { compoundFilter ->
+            applyCompoundFilter(compoundFilter)
         }
-    )
-    private val mlStudioView = org.jormungandr.dataframe.ml.MlTrainingStudioPanel(onDatasetLoaded = { loadedDf ->
-        dataFrame = loadedDf
-    })
-    private val qualityStudioView = DataQualityStudioPanel(initialDataFrame)
-    private val driftStudioView = org.jormungandr.dataframe.drift.DatasetDriftStudioPanel()
-    private val geoSpatialView = org.jormungandr.dataframe.spatial.GeoSpatialStudioPanel()
-    private val dataContractView = org.jormungandr.dataframe.contract.DataContractStudioPanel(initialDataFrame)
-    private val syntheticDataView = org.jormungandr.dataframe.synthetic.SyntheticDataStudioPanel(initialDataFrame) { synthDf ->
-        dataFrame = synthDf
-    }
-    private val arrowFlightView = org.jormungandr.dataframe.arrow.ArrowFlightStudioPanel(initialDataFrame) { streamedDf ->
-        dataFrame = streamedDf
-    }
-    private val featureStoreView = org.jormungandr.dataframe.featurestore.FeatureStoreStudioPanel(initialDataFrame) { fsDf ->
-        dataFrame = fsDf
-    }
-    private val filterBuilder = FilterBuilderPanel(initialDataFrame) { compoundFilter ->
-        applyCompoundFilter(compoundFilter)
     }
     private var isFilterBuilderVisible = false
+    private val tabbedPane = JBTabbedPane()
     private val filterContainer = JPanel(BorderLayout())
+
+    private val tabPlaceholders: List<JPanel>
 
     init {
         setupTable()
-
-        val tabbedPane = JBTabbedPane()
 
         // Tab 1: Grid View
         val gridTab = JPanel(BorderLayout())
@@ -123,43 +108,114 @@ class DataFrameGridPanel(
         gridTab.add(statusBar, BorderLayout.SOUTH)
 
         tabbedPane.addTab("Grid View", gridTab)
-        tabbedPane.addTab("Data Prep Studio", prepStudioView)
-        tabbedPane.addTab("✨ Data Copilot", copilotView)
-        tabbedPane.addTab("🤖 ML Studio", mlStudioView)
-        tabbedPane.addTab("🔍 Quality & Profiler", qualityStudioView)
-        tabbedPane.addTab("Chart View", chartView)
-        tabbedPane.addTab("3D & Web Charts", interactivePlotStudio)
-        tabbedPane.addTab("Column Profiler", profilerView)
-        tabbedPane.addTab("Distribution Drift", driftStudioView)
-        tabbedPane.addTab("Pivot Studio", pivotView)
-        tabbedPane.addTab("In-Memory SQL", sqlView)
-        tabbedPane.addTab("🗺️ Geo & Spatial", geoSpatialView)
-        tabbedPane.addTab("📜 Data Contracts", dataContractView)
-        tabbedPane.addTab("🧪 Synthetic Data & DP", syntheticDataView)
-        tabbedPane.addTab("✈️ Arrow Flight / IPC", arrowFlightView)
-        tabbedPane.addTab("🏪 Feature Store", featureStoreView)
+        val lazyTitles = listOf(
+            "Data Prep Studio", "✨ Data Copilot", "🤖 ML Studio", "🔍 Quality & Profiler",
+            "Chart View", "3D & Web Charts", "Column Profiler", "Distribution Drift",
+            "Pivot Studio", "In-Memory SQL", "🗺️ Geo & Spatial", "📜 Data Contracts",
+            "🧪 Synthetic Data & DP", "✈️ Arrow Flight / IPC", "🏪 Feature Store"
+        )
+        tabPlaceholders = lazyTitles.map { title ->
+            JPanel(BorderLayout()).also { p -> tabbedPane.addTab(title, p) }
+        }
 
         tabbedPane.addChangeListener {
-            when (tabbedPane.selectedIndex) {
-                1 -> prepStudioView.setDataFrame(dataFrame)
-                2 -> copilotView.updateDataFrame(dataFrame)
-                3 -> mlStudioView.setDataFrame(dataFrame)
-                4 -> qualityStudioView.setDataFrame(dataFrame)
-                5 -> chartView.setDataFrame(dataFrame)
-                6 -> interactivePlotStudio.setDataFrame(dataFrame)
-                7 -> profilerView.setDataFrame(dataFrame)
-                8 -> driftStudioView.compare(rawDataFrame, dataFrame)
-                9 -> pivotView.setDataFrame(dataFrame)
-                10 -> sqlView.setDataFrame(dataFrame)
-                12 -> dataContractView.setDataFrame(dataFrame)
-                13 -> syntheticDataView.setSourceDataFrame(dataFrame)
-                14 -> arrowFlightView.setDataFrame(dataFrame)
-                15 -> featureStoreView.setDataFrame(dataFrame)
-            }
+            ensureTabInitialized(tabbedPane.selectedIndex)
         }
 
         add(tabbedPane, BorderLayout.CENTER)
         updateMetadataViews()
+    }
+
+    private fun ensureTabInitialized(tabIndex: Int) {
+        if (tabIndex <= 0) return
+        val holder = tabPlaceholders.getOrNull(tabIndex - 1) ?: return
+        val df = dataFrame
+        fun mountIfAbsent(comp: JComponent) {
+            if (holder.componentCount == 0) {
+                holder.add(comp, BorderLayout.CENTER)
+                holder.revalidate()
+                holder.repaint()
+            }
+        }
+        when (tabIndex) {
+            1 -> {
+                val v = prepStudioView ?: DataPrepStudioPanel(df, gridTheme) { dataFrame = it }.also { prepStudioView = it }
+                mountIfAbsent(v)
+                v.setDataFrame(df)
+            }
+            2 -> {
+                val v = copilotView ?: DataScienceCopilotPanel(df) { sql ->
+                    val r = org.jormungandr.dataframe.sql.DataFrameSqlEngine.execute(dataFrame, sql)
+                    if (r is org.jormungandr.dataframe.sql.SqlExecutionResult.Success) dataFrame = r.dataFrame
+                }.also { copilotView = it }
+                mountIfAbsent(v)
+                v.updateDataFrame(df)
+            }
+            3 -> {
+                val v = mlStudioView ?: org.jormungandr.dataframe.ml.MlTrainingStudioPanel { dataFrame = it }.also { mlStudioView = it }
+                mountIfAbsent(v)
+                v.setDataFrame(df)
+            }
+            4 -> {
+                val v = qualityStudioView ?: DataQualityStudioPanel(df).also { qualityStudioView = it }
+                mountIfAbsent(v)
+                v.setDataFrame(df)
+            }
+            5 -> {
+                val v = chartView ?: DataFrameChartView(df).also { chartView = it }
+                mountIfAbsent(v)
+                v.setDataFrame(df)
+            }
+            6 -> {
+                val v = interactivePlotStudio ?: DataFrameInteractivePlotStudio(df).also { interactivePlotStudio = it }
+                mountIfAbsent(v)
+                v.setDataFrame(df)
+            }
+            7 -> {
+                val v = profilerView ?: ColumnProfilerPanel(df).also { profilerView = it }
+                mountIfAbsent(v)
+                v.setDataFrame(df)
+            }
+            8 -> {
+                val v = driftStudioView ?: org.jormungandr.dataframe.drift.DatasetDriftStudioPanel().also { driftStudioView = it }
+                mountIfAbsent(v)
+                v.compare(rawDataFrame, df)
+            }
+            9 -> {
+                val v = pivotView ?: PivotTablePanel(df, gridTheme).also { pivotView = it }
+                mountIfAbsent(v)
+                v.setDataFrame(df)
+            }
+            10 -> {
+                val v = sqlView ?: DataFrameSqlPanel(df, gridTheme).also { sqlView = it }
+                mountIfAbsent(v)
+                v.setDataFrame(df)
+            }
+            11 -> {
+                val v = geoSpatialView ?: org.jormungandr.dataframe.spatial.GeoSpatialStudioPanel().also { geoSpatialView = it }
+                mountIfAbsent(v)
+            }
+            12 -> {
+                val v = dataContractView ?: org.jormungandr.dataframe.contract.DataContractStudioPanel(df).also { dataContractView = it }
+                mountIfAbsent(v)
+                v.setDataFrame(df)
+            }
+            13 -> {
+                val v = syntheticDataView ?: org.jormungandr.dataframe.synthetic.SyntheticDataStudioPanel(df) { dataFrame = it }.also { syntheticDataView = it }
+                mountIfAbsent(v)
+                v.setSourceDataFrame(df)
+            }
+            14 -> {
+                val v = arrowFlightView ?: org.jormungandr.dataframe.arrow.ArrowFlightStudioPanel(df) { dataFrame = it }.also { arrowFlightView = it }
+                mountIfAbsent(v)
+                v.setDataFrame(df)
+            }
+            15 -> {
+                val v = featureStoreView ?: org.jormungandr.dataframe.featurestore.FeatureStoreStudioPanel(df) { dataFrame = it }.also { featureStoreView = it }
+                mountIfAbsent(v)
+                v.setDataFrame(df)
+            }
+        }
     }
 
     var dataFrame: DataFrame
@@ -169,16 +225,19 @@ class DataFrameGridPanel(
             tableModel.dataFrame = value
             currentSortColumn = -1
             headerRenderer.sortColumn = -1
-            prepStudioView.setDataFrame(value)
-            copilotView.updateDataFrame(value)
-            mlStudioView.setDataFrame(value)
-            chartView.setDataFrame(value)
-            interactivePlotStudio.setDataFrame(value)
-            profilerView.setDataFrame(value)
-            pivotView.setDataFrame(value)
-            sqlView.setDataFrame(value)
-            arrowFlightView.setDataFrame(value)
-            featureStoreView.setDataFrame(value)
+            prepStudioView?.setDataFrame(value)
+            copilotView?.updateDataFrame(value)
+            mlStudioView?.setDataFrame(value)
+            qualityStudioView?.setDataFrame(value)
+            chartView?.setDataFrame(value)
+            interactivePlotStudio?.setDataFrame(value)
+            profilerView?.setDataFrame(value)
+            pivotView?.setDataFrame(value)
+            sqlView?.setDataFrame(value)
+            dataContractView?.setDataFrame(value)
+            syntheticDataView?.setSourceDataFrame(value)
+            arrowFlightView?.setDataFrame(value)
+            featureStoreView?.setDataFrame(value)
             filterBuilder.setDataFrame(value)
             updateMetadataViews()
         }
@@ -189,8 +248,16 @@ class DataFrameGridPanel(
         cellRenderer.updateTheme(themeTokens)
         table.tableHeader.repaint()
         table.repaint()
-        pivotView.applyTheme(themeTokens)
-        sqlView.applyTheme(themeTokens)
+        pivotView?.applyTheme(themeTokens)
+        sqlView?.applyTheme(themeTokens)
+    }
+
+    override fun dispose() {
+        tabPlaceholders.forEach { p ->
+            for (c in p.components) {
+                if (c is com.intellij.openapi.Disposable) runCatching { c.dispose() }
+            }
+        }
     }
 
     private fun setupTable() {

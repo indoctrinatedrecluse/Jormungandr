@@ -326,6 +326,22 @@ enum class DataScienceProjectTemplate(
 
     private fun generateRequirementsTxt(): String = defaultDependencies.joinToString("\n") + "\n"
 
+    fun generateCondaEnvironmentYaml(projectName: String, pythonVersion: String = "3.11"): String {
+        val safeName = projectName.lowercase().replace(Regex("[^a-z0-9_-]"), "-").ifBlank { "jormungandr-env" }
+        val pipDeps = defaultDependencies.joinToString("\n") { "      - $it" }
+        return """
+            name: $safeName
+            channels:
+              - conda-forge
+              - defaults
+            dependencies:
+              - python=$pythonVersion
+              - pip
+              - pip:
+            $pipDeps
+        """.trimIndent() + "\n"
+    }
+
     private fun generateReadme(projectName: String): String = """
         # $projectName 🐍
         

@@ -238,13 +238,22 @@ class NotebookAudioPlayerCard(
         }
 
         fun estimateDurationMs(bytes: ByteArray, mime: String): Long {
-            if (bytes.isEmpty()) return 3000L
+            if (bytes.isEmpty()) return 0L
+            val sampledMs = runCatching {
+                javax.sound.sampled.AudioSystem.getAudioInputStream(java.io.ByteArrayInputStream(bytes)).use { ais ->
+                    val frames = ais.frameLength
+                    val rate = ais.format.frameRate
+                    if (frames > 0 && rate > 0f) ((frames / rate.toDouble()) * 1000.0).toLong() else null
+                }
+            }.getOrNull()
+            if (sampledMs != null && sampledMs > 0) return sampledMs.coerceIn(100L, 3600_000L)
+
             return if (mime.contains("wav")) {
                 // standard 44.1kHz 16-bit stereo = 176,400 bytes/sec
-                ((bytes.size.toDouble() / 176400.0) * 1000).toLong().coerceIn(1000, 300000)
+                ((bytes.size.toDouble() / 176400.0) * 1000).toLong().coerceIn(500, 300000)
             } else {
                 // ~128kbps = 16,000 bytes/sec
-                ((bytes.size.toDouble() / 16000.0) * 1000).toLong().coerceIn(1000, 300000)
+                ((bytes.size.toDouble() / 16000.0) * 1000).toLong().coerceIn(500, 300000)
             }
         }
 
@@ -276,19 +285,69 @@ class NotebookAudioPlayerCard(
 
         private fun generateAmplitudes(): List<Double> {
             val count = 64
-            if (bytes.size >= count * 2) {
-                val step = bytes.size / count
-                return (0 until count).map { i ->
-                    val idx = (i * step).coerceIn(0, bytes.size - 1)
-                    val raw = Math.abs(bytes[idx].toInt())
-                    (raw / 128.0).coerceIn(0.15, 0.95)
+            if (bytes.isEmpty()) return List(count) { 0.05 }
+
+            // Decode real PCM samples when standard AudioSystem codecs can read the stream (e.g. WAV/AIFF/AU)
+            val pcmAmps = runCatching {
+                javax.sound.sampled.AudioSystem.getAudioInputStream(java.io.ByteArrayInputStream(bytes)).use { ais ->
+                    val baseFormat = ais.format
+                    val targetFormat = javax.sound.sampled.AudioFormat(
+                        javax.sound.sampled.AudioFormat.Encoding.PCM_SIGNED,
+                        baseFormat.sampleRate.takeIf { it > 0f } ?: 44100f,
+                        16,
+                        baseFormat.channels.coerceAtLeast(1),
+                        baseFormat.channels.coerceAtLeast(1) * 2,
+                        baseFormat.sampleRate.takeIf { it > 0f } ?: 44100f,
+                        false
+                    )
+                    val decodedStream = if (baseFormat.encoding == javax.sound.sampled.AudioFormat.Encoding.PCM_SIGNED &&
+                        baseFormat.sampleSizeInBits == 16 && !baseFormat.isBigEndian
+                    ) {
+                        ais
+                    } else {
+                        javax.sound.sampled.AudioSystem.getAudioInputStream(targetFormat, ais)
+                    }
+                    decodedStream.use { stream ->
+                        val pcm = stream.readAllBytes()
+                        val totalSamples = pcm.size / 2
+                        if (totalSamples < count) return@runCatching null
+                        val samplesPerBin = (totalSamples / count).coerceAtLeast(1)
+                        val bins = ArrayList<Double>(count)
+                        for (b in 0 until count) {
+                            val startSample = b * samplesPerBin
+                            val endSample = minOf(totalSamples, startSample + samplesPerBin)
+                            var sumSq = 0.0
+                            var n = 0
+                            for (s in startSample until endSample) {
+                                val lo = pcm[s * 2].toInt() and 0xFF
+                                val hi = pcm[s * 2 + 1].toInt()
+                                val sample = ((hi shl 8) or lo).toDouble() / 32768.0
+                                sumSq += sample * sample
+                                n++
+                            }
+                            val rms = if (n > 0) kotlin.math.sqrt(sumSq / n) else 0.0
+                            bins.add((rms * 1.4).coerceIn(0.06, 0.98))
+                        }
+                        bins
+                    }
                 }
-            }
-            // Synthesize pleasant speech/audio waveform
-            val rand = Random(42)
+            }.getOrNull()
+            if (pcmAmps != null && pcmAmps.size == count) return pcmAmps
+
+            // Fallback for compressed bitstreams (MP3/OGG/AAC): compute byte-deviation envelope of payload
+            val payloadStart = minOf(64, bytes.size / 4)
+            val effectiveLen = (bytes.size - payloadStart).coerceAtLeast(1)
+            val step = (effectiveLen / count).coerceAtLeast(1)
             return (0 until count).map { i ->
-                val envelope = Math.sin((i.toDouble() / count) * Math.PI)
-                (0.2 + 0.7 * envelope * (0.6 + 0.4 * rand.nextDouble())).coerceIn(0.1, 0.95)
+                val start = payloadStart + i * step
+                val end = minOf(bytes.size, start + minOf(step, 256))
+                if (start >= end) 0.08 else {
+                    var sumDev = 0.0
+                    for (j in start until end) {
+                        sumDev += kotlin.math.abs(bytes[j].toInt()) / 128.0
+                    }
+                    (sumDev / (end - start)).coerceIn(0.08, 0.95)
+                }
             }
         }
 

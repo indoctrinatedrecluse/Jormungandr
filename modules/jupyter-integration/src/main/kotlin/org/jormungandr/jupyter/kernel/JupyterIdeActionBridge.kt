@@ -13,9 +13,13 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.wm.ToolWindowManager
+import org.jormungandr.core.util.SecurityEscaper
 import org.jormungandr.jupyter.model.CellOutput
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
 
 /**
  * Programmatic IDE Bridge connecting running Python code & Jupyter cells
@@ -27,19 +31,40 @@ object JupyterIdeActionBridge {
     const val TOKEN_START = "__JG_IDE_ACTION__"
     const val TOKEN_END = "__JG_IDE_ACTION_END__"
 
+    val BRIDGE_TOKEN: String by lazy {
+        val bytes = ByteArray(24)
+        SecureRandom().nextBytes(bytes)
+        Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    }
+
+    private val ALLOWED_ACTIONS = setOf(
+        "show_dataframe", "show_lakehouse", "show_pipeline_lineage", "show_database_studio",
+        "show_model_inspector", "show_gpu_monitor", "show_prompt_studio", "show_r_console",
+        "show_plots", "show_dag", "show_arrow_flight", "show_julia_studio",
+        "show_llm_eval", "show_api_workbench", "show_feature_store"
+    )
+
     fun processLine(line: String, onOutput: ((CellOutput) -> Unit)? = null): Boolean {
         if (!line.contains(TOKEN_START) || !line.contains(TOKEN_END)) return false
         val payload = line.substringAfter(TOKEN_START).substringBefore(TOKEN_END)
-        handleAction(payload, onOutput)
-        return true
+        return handleAction(payload, onOutput)
     }
 
-    fun handleAction(payload: String, onOutput: ((CellOutput) -> Unit)? = null) {
+    fun handleAction(payload: String, onOutput: ((CellOutput) -> Unit)? = null): Boolean {
         try {
             val json = JsonParser.parseString(payload).asJsonObject
-            val action = json.get("action")?.asString ?: return
-            val path = if (json.has("path") && !json.get("path").isJsonNull) json.get("path").asString else null
-            val title = if (json.has("title") && !json.get("title").isJsonNull) json.get("title").asString else "Jörmungandr Studio"
+            val token = json.get("bridge_token")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString ?: ""
+            if (!MessageDigest.isEqual(token.toByteArray(StandardCharsets.UTF_8), BRIDGE_TOKEN.toByteArray(StandardCharsets.UTF_8))) {
+                LOG.warn("Rejected unauthenticated IDE bridge trigger.")
+                return false
+            }
+            val action = json.get("action")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString ?: return false
+            if (action !in ALLOWED_ACTIONS) {
+                LOG.warn("Rejected unknown IDE bridge action: $action")
+                return false
+            }
+            val path = json.get("path")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString
+            val title = json.get("title")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString ?: "Jörmungandr Studio"
             val dataObj = if (json.has("data") && json.get("data").isJsonObject) json.getAsJsonObject("data") else null
 
             ApplicationManager.getApplication().invokeLater {
@@ -69,8 +94,10 @@ object JupyterIdeActionBridge {
             if (onOutput != null) {
                 emitNotificationCard(action, title, path, onOutput)
             }
+            return true
         } catch (e: Throwable) {
-            LOG.warn("Failed to process Jörmungandr IDE Action: $payload", e)
+            LOG.warn("Failed to process Jörmungandr IDE Action", e)
+            return false
         }
     }
 
@@ -101,14 +128,12 @@ object JupyterIdeActionBridge {
                 val cols = dataObj.getAsJsonArray("columns").map { it.asString }
                 val records = dataObj.getAsJsonArray("records")
                 val sb = StringBuilder()
-                sb.append(cols.joinToString(",")).append("\n")
+                sb.append(cols.joinToString(",") { SecurityEscaper.escapeCsvCell(it) }).append("\n")
                 for (elem in records) {
                     val rec = elem.asJsonObject
                     val row = cols.map { col ->
                         val v = if (rec.has(col) && !rec.get(col).isJsonNull) rec.get(col).asString else ""
-                        if (v.contains(",") || v.contains("\"") || v.contains("\n")) {
-                            "\"" + v.replace("\"", "\"\"") + "\""
-                        } else v
+                        SecurityEscaper.escapeCsvCell(v)
                     }
                     sb.append(row.joinToString(",")).append("\n")
                 }
@@ -256,9 +281,9 @@ object JupyterIdeActionBridge {
             "show_llm_eval" -> "🛡️" to "LLM Evaluation & Prompt Red-Teaming Studio"
             "show_api_workbench" -> "⚡" to "API & Inference Microservice Workbench with Live Mock Server"
             "show_feature_store" -> "🏪" to "Feature Store & Time-Travel Lakehouse Studio"
-            else -> "⚡" to action
+            else -> "⚡" to SecurityEscaper.escapeHtml(action)
         }
-        val targetDesc = if (!path.isNullOrBlank()) "Target: <code>${File(path).name}</code>" else "Active Studio Window"
+        val targetDesc = if (!path.isNullOrBlank()) "Target: <code>${SecurityEscaper.escapeHtml(File(path).name)}</code>" else "Active Studio Window"
         val cardHtml = """
             <div style="background: linear-gradient(135deg, #0f172a, #1e293b); border: 1px solid #38bdf8; border-radius: 8px; padding: 10px 14px; margin: 6px 0; color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
                 <div style="display: flex; align-items: center; justify-content: space-between;">

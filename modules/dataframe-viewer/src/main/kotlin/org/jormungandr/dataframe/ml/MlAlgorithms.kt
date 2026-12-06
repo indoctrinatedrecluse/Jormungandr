@@ -55,8 +55,39 @@ data class ClassificationResult(
     val rocCurveAuc: Double,
     val yTrue: DoubleArray,
     val yPred: DoubleArray,
-    val probabilities: Array<DoubleArray>
+    val probabilities: Array<DoubleArray>,
+    val featureNames: List<String> = emptyList(),
+    val weights: Array<DoubleArray> = emptyArray(),
+    val featureMeans: DoubleArray = DoubleArray(0),
+    val featureStds: DoubleArray = DoubleArray(0)
 ) {
+    /**
+     * Predicts class probabilities [0..numClasses-1] for a raw unstandardized feature vector.
+     */
+    fun predictProbabilities(rawRow: DoubleArray): DoubleArray {
+        val numClasses = weights.size
+        if (numClasses == 0) return DoubleArray(maxOf(classLabels.size, 1)) { 1.0 / maxOf(classLabels.size, 1) }
+        val p = featureMeans.size.takeIf { it > 0 } ?: (weights[0].size - 1)
+        val logits = DoubleArray(numClasses) { c ->
+            var sum = weights[c][0]
+            for (j in 0 until minOf(p, rawRow.size)) {
+                val mean = featureMeans.getOrElse(j) { 0.0 }
+                val std = featureStds.getOrElse(j) { 1.0 }.takeIf { it > 1e-12 } ?: 1.0
+                sum += weights[c][j + 1] * ((rawRow[j] - mean) / std)
+            }
+            sum
+        }
+        val maxVal = logits.maxOrNull() ?: 0.0
+        val expVals = DoubleArray(numClasses) { exp(logits[it] - maxVal) }
+        val sumExp = expVals.sum().coerceAtLeast(1e-12)
+        return DoubleArray(numClasses) { expVals[it] / sumExp }
+    }
+
+    fun predictClassProbability(rawRow: DoubleArray, targetClassIndex: Int = if (classLabels.size > 1) 1 else 0): Double {
+        val probs = predictProbabilities(rawRow)
+        return probs.getOrElse(targetClassIndex.coerceIn(0, maxOf(probs.size - 1, 0))) { 0.5 }
+    }
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is ClassificationResult) return false
@@ -227,7 +258,8 @@ object MlAlgorithms {
         classLabels: List<String>,
         epochs: Int = 80,
         learningRate: Double = 0.05,
-        l2Penalty: Double = 0.01
+        l2Penalty: Double = 0.01,
+        featureNames: List<String> = emptyList()
     ): ClassificationResult {
         val numClasses = max(classLabels.size, 2)
         val n = trainX.size
@@ -259,6 +291,7 @@ object MlAlgorithms {
         val weights = Array(numClasses) { DoubleArray(p + 1) }
 
         // One-vs-Rest training loop
+        val alpha = learningRate.coerceAtLeast(1e-5)
         for (c in 0 until numClasses) {
             val w = weights[c]
             for (ep in 0 until epochs) {
@@ -277,11 +310,10 @@ object MlAlgorithms {
                     }
                 }
 
-                // Update with gradient descent and light L2 regularization
-                val alpha = max(learningRate, 0.5)
+                // Update with gradient descent and L2 regularization
                 w[0] -= alpha * (grad[0] / n)
                 for (j in 1..p) {
-                    w[j] = w[j] * (1.0 - 0.001 * l2Penalty) - alpha * (grad[j] / n)
+                    w[j] -= alpha * ((grad[j] / n) + (l2Penalty / n) * w[j])
                 }
             }
         }
@@ -381,6 +413,7 @@ object MlAlgorithms {
         rocPoints.add(1.0 to 1.0)
         rocPoints.sortBy { it.first }
 
+        val resolvedFeatureNames = if (featureNames.size == p) featureNames else (0 until p).map { "Feature_$it" }
         return ClassificationResult(
             modelName = "Logistic Regression",
             accuracy = accuracy,
@@ -393,7 +426,11 @@ object MlAlgorithms {
             rocCurveAuc = auc,
             yTrue = evalY,
             yPred = yPred,
-            probabilities = probMatrix
+            probabilities = probMatrix,
+            featureNames = resolvedFeatureNames,
+            weights = weights,
+            featureMeans = means,
+            featureStds = stds
         )
     }
 
@@ -433,13 +470,15 @@ object MlAlgorithms {
                 minD2
             }
             val totalDist = dists.sum()
-            var r = rand.nextDouble() * totalDist
-            var selectedIdx = 0
-            for (i in 0 until n) {
-                r -= dists[i]
-                if (r <= 0) {
-                    selectedIdx = i
-                    break
+            var selectedIdx = if (totalDist <= 0.0) rand.nextInt(n) else n - 1
+            if (totalDist > 0.0) {
+                var r = rand.nextDouble() * totalDist
+                for (i in 0 until n) {
+                    r -= dists[i]
+                    if (r <= 0) {
+                        selectedIdx = i
+                        break
+                    }
                 }
             }
             for (j in 0 until p) centroids[c][j] = data[selectedIdx][j]
@@ -590,8 +629,9 @@ object MlAlgorithms {
             }
         }
 
-        val totalVar = eigenvalues.sum().coerceAtLeast(1e-9)
-        val varRatios = DoubleArray(k) { i -> eigenvalues[i] / totalVar }
+        // Total variance is trace of sample covariance matrix cov across all p dimensions
+        val totalTraceVar = (0 until p).sumOf { cov[it][it].coerceAtLeast(0.0) }.coerceAtLeast(1e-9)
+        val varRatios = DoubleArray(k) { i -> (eigenvalues[i] / totalTraceVar).coerceIn(0.0, 1.0) }
         val cumRatios = DoubleArray(k)
         var runningSum = 0.0
         for (i in 0 until k) {
@@ -644,19 +684,63 @@ object MlAlgorithms {
     private fun computeInertiaFast(data: Array<DoubleArray>, k: Int, rand: Random): Double {
         val n = data.size
         val p = data[0].size
-        val centroids = Array(k) { DoubleArray(p) }
-        for (c in 0 until k) {
-            val idx = (c * (n / k)).coerceIn(0, n - 1)
-            for (j in 0 until p) centroids[c][j] = data[idx][j]
+        val safeK = k.coerceIn(1, n)
+        val centroids = Array(safeK) { DoubleArray(p) }
+        val firstIdx = rand.nextInt(n)
+        System.arraycopy(data[firstIdx], 0, centroids[0], 0, p)
+        for (c in 1 until safeK) {
+            var bestIdx = c % n
+            var maxMinD2 = -1.0
+            for (i in 0 until n) {
+                var minD2 = Double.MAX_VALUE
+                for (prev in 0 until c) {
+                    val d2 = euclideanDist2(data[i], centroids[prev])
+                    if (d2 < minD2) minD2 = d2
+                }
+                if (minD2 > maxMinD2) {
+                    maxMinD2 = minD2
+                    bestIdx = i
+                }
+            }
+            System.arraycopy(data[bestIdx], 0, centroids[c], 0, p)
         }
+
+        val assignments = IntArray(n)
+        for (iter in 0 until 15) {
+            var changed = false
+            for (i in 0 until n) {
+                var bestC = 0
+                var bestD2 = Double.MAX_VALUE
+                for (c in 0 until safeK) {
+                    val d2 = euclideanDist2(data[i], centroids[c])
+                    if (d2 < bestD2) {
+                        bestD2 = d2
+                        bestC = c
+                    }
+                }
+                if (assignments[i] != bestC) {
+                    assignments[i] = bestC
+                    changed = true
+                }
+            }
+            val counts = IntArray(safeK)
+            val sums = Array(safeK) { DoubleArray(p) }
+            for (i in 0 until n) {
+                val c = assignments[i]
+                counts[c]++
+                for (j in 0 until p) sums[c][j] += data[i][j]
+            }
+            for (c in 0 until safeK) {
+                if (counts[c] > 0) {
+                    for (j in 0 until p) centroids[c][j] = sums[c][j] / counts[c]
+                }
+            }
+            if (!changed) break
+        }
+
         var inertia = 0.0
         for (i in 0 until n) {
-            var minD2 = Double.MAX_VALUE
-            for (c in 0 until k) {
-                val d2 = euclideanDist2(data[i], centroids[c])
-                if (d2 < minD2) minD2 = d2
-            }
-            inertia += minD2
+            inertia += euclideanDist2(data[i], centroids[assignments[i]])
         }
         return inertia
     }
@@ -758,7 +842,7 @@ object MlAlgorithms {
         return Array(n) { i -> DoubleArray(n) { j -> augmented[i][j + n] } }
     }
 
-    private fun expandPolynomialDegree2(
+    fun expandPolynomialDegree2(
         x: Array<DoubleArray>,
         featureNames: List<String>
     ): Pair<Array<DoubleArray>, List<String>> {
@@ -771,13 +855,24 @@ object MlAlgorithms {
         for (j in 0 until p) {
             newCols.add("${featureNames[j]}^2")
         }
+        val pairs = mutableListOf<Pair<Int, Int>>()
+        for (i in 0 until p) {
+            for (j in i + 1 until p) {
+                newCols.add("${featureNames[i]}*${featureNames[j]}")
+                pairs.add(i to j)
+            }
+        }
 
-        val expandedP = p + p
-        val expandedX = Array(n) { i ->
+        val expandedP = newCols.size
+        val expandedX = Array(n) { r ->
             val row = DoubleArray(expandedP)
             for (j in 0 until p) {
-                row[j] = x[i][j]
-                row[p + j] = x[i][j] * x[i][j]
+                row[j] = x[r][j]
+                row[p + j] = x[r][j] * x[r][j]
+            }
+            var idx = p * 2
+            for ((a, b) in pairs) {
+                row[idx++] = x[r][a] * x[r][b]
             }
             row
         }

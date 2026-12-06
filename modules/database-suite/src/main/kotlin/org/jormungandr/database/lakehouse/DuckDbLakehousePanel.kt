@@ -39,7 +39,7 @@ import javax.swing.table.DefaultTableModel
  */
 class DuckDbLakehousePanel(
     val project: Project? = null
-) : JPanel(BorderLayout()) {
+) : JPanel(BorderLayout()), com.intellij.openapi.Disposable {
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
@@ -113,7 +113,9 @@ class DuckDbLakehousePanel(
                 }
                 if (chooser.showOpenDialog(this@DuckDbLakehousePanel) == JFileChooser.APPROVE_OPTION) {
                     val file = chooser.selectedFile
-                    val cleanPath = file.absolutePath.replace('\\', '/')
+                    val cleanPath = org.jormungandr.core.util.SecurityEscaper.escapeSqlStringLiteral(
+                        file.absolutePath.replace('\\', '/')
+                    )
                     val ext = file.extension.lowercase()
                     val query = when (ext) {
                         "parquet" -> "SELECT * FROM read_parquet('$cleanPath') LIMIT 100;"
@@ -199,7 +201,7 @@ class DuckDbLakehousePanel(
             isFocusable = false
             toolTipText = "Export query as Python (DuckDB & Polars) code to clipboard"
             addActionListener {
-                val sql = sqlEditor.text.trim().replace("\"", "\\\"")
+                val sql = org.jormungandr.core.util.SecurityEscaper.escapePythonString(sqlEditor.text.trim())
                 val py = """
 # Jörmungandr Generated Lakehouse Script
 import duckdb
@@ -207,9 +209,7 @@ import polars as pl
 
 # 1. Execute via embedded DuckDB engine
 conn = duckdb.connect()
-query = \"\"\"
-$sql
-\"\"\"
+query = "$sql"
 res = conn.sql(query)
 df_pandas = res.to_df()
 print("DuckDB Results:")
@@ -236,10 +236,15 @@ print(f"Polars DataFrame shape: {df_polars.shape}")
             addListSelectionListener {
                 val sel = selectedValue ?: return@addListSelectionListener
                 if (sel.startsWith("📊 ")) {
-                    val tbl = sel.substringAfter("📊 ").substringBefore(" (")
-                    sqlEditor.text = "SELECT * FROM \"$tbl\" LIMIT 100;"
+                    val tbl = org.jormungandr.core.util.SecurityEscaper.quoteSqlIdentifier(
+                        sel.substringAfter("📊 ").substringBefore(" ("),
+                        alwaysQuote = true
+                    )
+                    sqlEditor.text = "SELECT * FROM $tbl LIMIT 100;"
                 } else if (sel.startsWith("📁 ")) {
-                    val path = sel.substringAfter("📁 ").substringBefore(" (")
+                    val path = org.jormungandr.core.util.SecurityEscaper.escapeSqlStringLiteral(
+                        sel.substringAfter("📁 ").substringBefore(" (")
+                    )
                     sqlEditor.text = "SELECT * FROM '$path' LIMIT 100;"
                 }
             }
@@ -432,5 +437,9 @@ print(f"Polars DataFrame shape: {df_polars.shape}")
         }
         sqlEditor.text = sql
         sqlEditor.requestFocus()
+    }
+
+    override fun dispose() {
+        runCatching { scope.cancel() }
     }
 }

@@ -22,7 +22,7 @@ class SqlQueryExecutorTest {
             dialect = DatabaseDialect.SQLITE,
             databaseName = ":memory:"
         )
-        connection = DatabaseConnectionManager.connect(config)
+        connection = checkNotNull(DatabaseConnectionManager.connect(config))
 
         connection.createStatement().use { st ->
             st.execute("CREATE TABLE inventory (item_id INTEGER PRIMARY KEY, item_name TEXT, price REAL, in_stock INTEGER);")
@@ -83,7 +83,7 @@ class SqlQueryExecutorTest {
             dialect = DatabaseDialect.DUCKDB,
             databaseName = ":memory:"
         )
-        val duckConn = DatabaseConnectionManager.connect(duckConfig)
+        val duckConn = checkNotNull(DatabaseConnectionManager.connect(duckConfig))
         duckConn.createStatement().use { st ->
             st.execute("CREATE TABLE sales (id INTEGER, category VARCHAR, amount DOUBLE);")
             st.execute("INSERT INTO sales VALUES (1, 'Tech', 100.0), (2, 'Tech', 200.0), (3, 'Home', 50.0);")

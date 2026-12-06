@@ -125,17 +125,28 @@ class NewConnectionDialog(project: Project? = null) : DialogWrapper(project, tru
         val bottomBar = JPanel(BorderLayout()).apply {
             border = EmptyBorder(8, 0, 0, 0)
         }
-        val testBtn = JButton("Test Connection").apply {
-            addActionListener {
-                val cfg = buildCurrentConfig()
-                val testRes = DatabaseConnectionManager.testConnection(cfg)
-                if (testRes.isSuccess && testRes.getOrNull() == true) {
-                    testStatusLabel.text = "✓ Connection Successful"
-                    testStatusLabel.foreground = Color(40, 160, 60)
-                } else {
-                    val err = testRes.exceptionOrNull()?.message ?: "Failed to connect"
-                    testStatusLabel.text = "✗ $err"
-                    testStatusLabel.foreground = Color(200, 40, 40)
+        val testBtn = JButton("Test Connection")
+        testBtn.addActionListener {
+            val cfg = buildCurrentConfig()
+            testBtn.isEnabled = false
+            testStatusLabel.text = "Testing connection..."
+            testStatusLabel.foreground = com.intellij.ui.JBColor(Color(80, 100, 120), Color(160, 175, 195))
+            java.util.concurrent.CompletableFuture.supplyAsync {
+                DatabaseConnectionManager.testConnection(cfg)
+            }.whenComplete { testRes, throwable ->
+                SwingUtilities.invokeLater {
+                    testBtn.isEnabled = true
+                    if (throwable != null) {
+                        testStatusLabel.text = "✗ ${throwable.cause?.message ?: throwable.message ?: "Failed to connect"}"
+                        testStatusLabel.foreground = Color(200, 40, 40)
+                    } else if (testRes != null && testRes.isSuccess && testRes.getOrNull() == true) {
+                        testStatusLabel.text = "✓ Connection Successful"
+                        testStatusLabel.foreground = Color(40, 160, 60)
+                    } else {
+                        val err = testRes?.exceptionOrNull()?.message ?: "Failed to connect"
+                        testStatusLabel.text = "✗ $err"
+                        testStatusLabel.foreground = Color(200, 40, 40)
+                    }
                 }
             }
         }

@@ -541,26 +541,40 @@ class MlTrainingStudioPanel(
             MlTaskType.REGRESSION -> {
                 val prep = MlDataExtractor.extract(currentDataFrame, features, target, testSplit, isClassification = false)
                 val modelName = modelCombo.selectedItem as? String ?: "Ridge"
-                val result = if (modelName.contains("Polynomial")) {
+                val isPoly = modelName.contains("Polynomial")
+                val result = if (isPoly) {
                     MlAlgorithms.trainPolynomialRegression(prep.trainX, prep.trainY, prep.testX, prep.testY, prep.featureNames)
                 } else {
                     val l2 = if (modelName.contains("Ridge")) 0.05 else 0.0
                     MlAlgorithms.trainRidgeRegression(prep.trainX, prep.trainY, prep.testX, prep.testY, prep.featureNames, l2, modelName)
                 }
                 canvas.regressionResult = result
-                canvas.featureImportanceItems = result.featureNames.mapIndexed { i, f -> f to result.coefficients[i] }.sortedByDescending { Math.abs(it.second) }
+                canvas.featureImportanceItems = result.featureNames.mapIndexed { i, f -> f to result.coefficients.getOrElse(i) { 0.0 } }.sortedByDescending { Math.abs(it.second) }
                 canvas.viewMode = MlVisualizerViewMode.REGRESSION_ACTUAL_VS_PRED
                 viewModeCombo.selectedItem = MlVisualizerViewMode.REGRESSION_ACTUAL_VS_PRED
                 updateKpis(listOf("R²" to "%.4f".format(result.r2), "RMSE" to "%.4f".format(result.rmse), "MAE" to "%.4f".format(result.mae)))
 
-                val report = ModelExplainabilityEngine.explainRegression(result, prep.testX)
+                val explainX = if (isPoly) MlAlgorithms.expandPolynomialDegree2(prep.testX, prep.featureNames).first else prep.testX
+                val report = ModelExplainabilityEngine.explainRegression(result, explainX)
                 explainabilityPanel.setReport(report)
             }
             MlTaskType.CLASSIFICATION -> {
                 val prep = MlDataExtractor.extract(currentDataFrame, features, target, testSplit, isClassification = true)
-                val result = MlAlgorithms.trainLogisticRegression(prep.trainX, prep.trainY, prep.testX, prep.testY, prep.classLabels)
+                val result = MlAlgorithms.trainLogisticRegression(
+                    trainX = prep.trainX,
+                    trainY = prep.trainY,
+                    testX = prep.testX,
+                    testY = prep.testY,
+                    classLabels = prep.classLabels,
+                    featureNames = prep.featureNames
+                )
                 canvas.classificationResult = result
-                canvas.featureImportanceItems = prep.featureNames.mapIndexed { i, f -> f to (0.5 - (i * 0.1)) }
+                val targetClassIdx = if (result.classLabels.size > 1) 1 else 0
+                val learnedWeights = result.weights.getOrNull(targetClassIdx)
+                canvas.featureImportanceItems = prep.featureNames.mapIndexed { i, f ->
+                    val wVal = learnedWeights?.getOrNull(i + 1) ?: 0.0
+                    f to wVal
+                }.sortedByDescending { Math.abs(it.second) }
                 canvas.viewMode = MlVisualizerViewMode.CLASSIFICATION_CONFUSION_MATRIX
                 viewModeCombo.selectedItem = MlVisualizerViewMode.CLASSIFICATION_CONFUSION_MATRIX
                 updateKpis(listOf("Accuracy" to "%.2f%%".format(result.accuracy * 100), "F1 Score" to "%.4f".format(result.f1), "ROC AUC" to "%.4f".format(result.rocCurveAuc)))
@@ -568,13 +582,7 @@ class MlTrainingStudioPanel(
                 val report = ModelExplainabilityEngine.explainClassification(
                     result = result,
                     xMatrix = prep.testX,
-                    predictProba = { row ->
-                        var z = 0.0
-                        for (j in 0 until minOf(row.size, prep.featureNames.size)) {
-                            z += row[j] * (0.5 - (j * 0.1))
-                        }
-                        1.0 / (1.0 + Math.exp(-z))
-                    }
+                    predictProba = { row -> result.predictClassProbability(row, targetClassIdx) }
                 )
                 explainabilityPanel.setReport(report)
             }
@@ -594,7 +602,7 @@ class MlTrainingStudioPanel(
                 canvas.pcaResult = result
                 canvas.viewMode = MlVisualizerViewMode.PCA_SCREE_PLOT
                 viewModeCombo.selectedItem = MlVisualizerViewMode.PCA_SCREE_PLOT
-                val top2Var = (result.cumulativeVariance.getOrNull(1) ?: result.cumulativeVariance[0]) * 100
+                val top2Var = (result.cumulativeVariance.getOrNull(1) ?: result.cumulativeVariance.getOrNull(0) ?: 0.0) * 100
                 updateKpis(listOf("Top 2 PCs Variance" to "%.1f%%".format(top2Var), "Components" to "${result.explainedVarianceRatio.size}"))
             }
         }

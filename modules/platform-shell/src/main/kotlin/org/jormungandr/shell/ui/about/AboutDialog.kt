@@ -214,9 +214,20 @@ class AboutDialog(project: Project? = null) : DialogWrapper(project, true) {
         return arrayOf(okAction)
     }
 
-    private fun loadLicenseText(): String {
-        val stream = AboutDialog::class.java.getResourceAsStream("/LICENSE")
-        return stream?.bufferedReader()?.use { it.readText() }
-            ?: "Apache License 2.0\nCopyright 2025-2026 indoctrinatedrecluse\n\n(Full LICENSE file available in repository root)"
+    private fun loadLicenseText(): String = loadLicenseFromClasspath()
+
+    companion object {
+        fun loadLicenseFromClasspath(): String {
+            val urls = AboutDialog::class.java.classLoader.getResources("LICENSE")
+            while (urls.hasMoreElements()) {
+                val url = urls.nextElement()
+                val text = runCatching { url.openStream().bufferedReader(Charsets.UTF_8).use { it.readText() } }.getOrNull()
+                if (text != null && text.contains("indoctrinatedrecluse")) {
+                    return text
+                }
+            }
+            return AboutDialog::class.java.getResourceAsStream("/LICENSE")?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                ?: "Apache License 2.0\nCopyright 2025-2026 indoctrinatedrecluse\n\n(Full LICENSE file available in repository root)"
+        }
     }
 }

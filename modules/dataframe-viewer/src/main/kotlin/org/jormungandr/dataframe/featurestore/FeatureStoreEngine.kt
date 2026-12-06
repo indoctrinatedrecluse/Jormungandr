@@ -19,17 +19,23 @@ package org.jormungandr.dataframe.featurestore
 import org.jormungandr.dataframe.model.ColumnMetadata
 import org.jormungandr.dataframe.model.DataFrame
 import org.jormungandr.dataframe.model.DataTypeCategory
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneOffset
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Feature Store Engine supporting Feast/Hopsworks schemas,
- * leakage-free Point-In-Time (As-Of) Joins, and Delta Lakehouse Time-Travel.
+ * leakage-free Point-In-Time (As-Of) binary-search Joins, and snapshot versioning.
  */
 object FeatureStoreEngine {
 
     private val registeredEntities = ConcurrentHashMap<String, FeatureEntity>()
     private val registeredViews = ConcurrentHashMap<String, FeatureViewDefinition>()
-    private val snapshots = mutableListOf<Pair<TimeTravelSnapshot, DataFrame>>()
+    private val viewFeatureTables = ConcurrentHashMap<String, DataFrame>()
+    private val snapshots = CopyOnWriteArrayList<Pair<TimeTravelSnapshot, DataFrame>>()
 
     init {
         seedDefaults()
@@ -45,12 +51,22 @@ object FeatureStoreEngine {
         registeredEntities[entity.name] = entity
     }
 
-    fun registerFeatureView(view: FeatureViewDefinition) {
+    fun registerFeatureView(view: FeatureViewDefinition, backingData: DataFrame? = null) {
         registeredViews[view.name] = view
+        if (backingData != null) {
+            viewFeatureTables[view.name] = backingData
+        }
     }
 
+    fun ingestFeatureViewData(viewName: String, featureDf: DataFrame) {
+        viewFeatureTables[viewName] = featureDf
+    }
+
+    fun getFeatureViewData(viewName: String): DataFrame? = viewFeatureTables[viewName]
+
+    @Synchronized
     fun recordSnapshot(df: DataFrame, changeType: String, message: String): TimeTravelSnapshot {
-        val version = (snapshots.size).toLong()
+        val version = snapshots.size.toLong()
         val snapshot = TimeTravelSnapshot(
             version = version,
             timestampMs = System.currentTimeMillis(),
@@ -67,22 +83,32 @@ object FeatureStoreEngine {
     }
 
     /**
-     * Executes a Point-in-Time (As-of) Join without future data leakage.
-     * Enriches [observationDf] with historical features matching entity key at timestamp t.
+     * Executes a leakage-free Point-in-Time (As-Of) Join via binary search per entity key.
+     * Matches each observation row `(entityKey, t_obs)` to the most recent feature record
+     * with `featureTimestamp <= t_obs` (respecting optional view TTL) and never leaks future data.
      */
     fun executePointInTimeJoin(
         observationDf: DataFrame,
         viewName: String,
-        config: PointInTimeJoinConfig
+        config: PointInTimeJoinConfig,
+        explicitFeatureDf: DataFrame? = null
     ): DataFrame {
         val view = registeredViews[viewName] ?: return observationDf
+        val featureDf = explicitFeatureDf ?: viewFeatureTables[viewName]
 
-        // Discover or mock feature values
+        val requestedFeatureFields = if (config.selectedFeatures.isEmpty()) {
+            view.features
+        } else {
+            view.features.filter { config.selectedFeatures.contains(it.name) }
+        }
+
+        val obsKeyIdx = observationDf.getColumnIndex(config.entityJoinKey)
+        val obsTsIdx = observationDf.getColumnIndex(config.timestampColumn)
+
         val newColumns = observationDf.columns.toMutableList()
-        val requestedFeatureFields = view.features.filter { config.selectedFeatures.contains(it.name) }
-
         for (f in requestedFeatureFields) {
-            val cat = when (f.dataType.lowercase()) {
+            val featSrcCol = featureDf?.columns?.firstOrNull { it.name == f.name }
+            val cat = featSrcCol?.category ?: when (f.dataType.lowercase()) {
                 "int", "long", "bigint" -> DataTypeCategory.INTEGER
                 "float", "double" -> DataTypeCategory.FLOAT
                 "bool", "boolean" -> DataTypeCategory.BOOLEAN
@@ -98,20 +124,68 @@ object FeatureStoreEngine {
             )
         }
 
-        // Populate joined rows
-        val joinedRows = observationDf.rows.mapIndexed { rIndex, row ->
-            val rowValues = row.toMutableList()
-            for (f in requestedFeatureFields) {
-                val value: Any = when (f.name) {
-                    "avg_transaction_amount_30d" -> 45.20 + (rIndex * 1.5)
-                    "login_count_7d" -> (rIndex % 15) + 1L
-                    "is_premium_subscriber" -> rIndex % 3 == 0
-                    "risk_score" -> 0.12 + ((rIndex % 5) * 0.15)
-                    else -> "feature_val_$rIndex"
-                }
-                rowValues.add(value)
+        if (featureDf == null || obsKeyIdx < 0 || obsTsIdx < 0) {
+            val emptyJoined = observationDf.rows.map { row ->
+                row + List(requestedFeatureFields.size) { null }
             }
-            rowValues.toList()
+            val resultDf = DataFrame("${observationDf.name}_PIT_Enriched", newColumns, emptyJoined)
+            recordSnapshot(resultDf, "POINT_IN_TIME_JOIN", "Joined $viewName (missing key/ts column or source data)")
+            return resultDf
+        }
+
+        val featKeyIdx = featureDf.getColumnIndex(config.entityJoinKey)
+            .let { if (it >= 0) it else view.entities.firstNotNullOfOrNull { e -> featureDf.getColumnIndex(e).takeIf { i -> i >= 0 } } ?: -1 }
+        val featTsIdx = featureDf.getColumnIndex(config.timestampColumn)
+            .let { if (it >= 0) it else featureDf.getColumnIndex("event_timestamp") }
+
+        val featColIndices = requestedFeatureFields.map { f -> featureDf.getColumnIndex(f.name) }
+
+        // Index historical feature rows by entityKey sorted ascending by normalized epoch millis
+        data class IndexedFeatureRow(val tsEpochMs: Long, val row: List<Any?>)
+
+        val entityHistory = HashMap<String, MutableList<IndexedFeatureRow>>()
+        if (featKeyIdx >= 0 && featTsIdx >= 0) {
+            for (fRow in featureDf.rows) {
+                val keyStr = fRow.getOrNull(featKeyIdx)?.toString() ?: continue
+                val ts = parseTimestampEpochMs(fRow.getOrNull(featTsIdx)) ?: continue
+                entityHistory.getOrPut(keyStr) { mutableListOf() }.add(IndexedFeatureRow(ts, fRow))
+            }
+            entityHistory.values.forEach { list -> list.sortBy { it.tsEpochMs } }
+        }
+
+        val ttlMs = if (view.ttlSeconds > 0L) view.ttlSeconds * 1000L else Long.MAX_VALUE
+
+        val joinedRows = observationDf.rows.map { obsRow ->
+            val obsKey = obsRow.getOrNull(obsKeyIdx)?.toString()
+            val obsTs = parseTimestampEpochMs(obsRow.getOrNull(obsTsIdx))
+
+            val matchedFeatureRow: IndexedFeatureRow? = if (obsKey != null && obsTs != null) {
+                val history = entityHistory[obsKey]
+                if (history != null && history.isNotEmpty()) {
+                    // Binary search for greatest index with tsEpochMs <= obsTs
+                    var lo = 0
+                    var hi = history.size - 1
+                    var bestIdx = -1
+                    while (lo <= hi) {
+                        val mid = (lo + hi) ushr 1
+                        if (history[mid].tsEpochMs <= obsTs) {
+                            bestIdx = mid
+                            lo = mid + 1
+                        } else {
+                            hi = mid - 1
+                        }
+                    }
+                    if (bestIdx >= 0) {
+                        val candidate = history[bestIdx]
+                        if (obsTs - candidate.tsEpochMs <= ttlMs) candidate else null
+                    } else null
+                } else null
+            } else null
+
+            val appended = featColIndices.map { cIdx ->
+                if (matchedFeatureRow != null && cIdx >= 0) matchedFeatureRow.row.getOrNull(cIdx) else null
+            }
+            obsRow + appended
         }
 
         val enrichedDf = DataFrame(
@@ -120,8 +194,24 @@ object FeatureStoreEngine {
             rows = joinedRows
         )
 
-        recordSnapshot(enrichedDf, "POINT_IN_TIME_JOIN", "Enriched with $viewName (${requestedFeatureFields.size} features)")
+        recordSnapshot(enrichedDf, "POINT_IN_TIME_JOIN", "As-Of joined $viewName (${requestedFeatureFields.size} features)")
         return enrichedDf
+    }
+
+    private fun parseTimestampEpochMs(raw: Any?): Long? {
+        if (raw == null) return null
+        if (raw is Number) {
+            val v = raw.toLong()
+            // Heuristic: treat values < 10_000_000_000 as epoch seconds, normalize to millis consistently
+            return if (kotlin.math.abs(v) < 10_000_000_000L) v * 1000L else v
+        }
+        val str = raw.toString().trim()
+        str.toLongOrNull()?.let { v ->
+            return if (kotlin.math.abs(v) < 10_000_000_000L) v * 1000L else v
+        }
+        return runCatching { Instant.parse(str).toEpochMilli() }.getOrNull()
+            ?: runCatching { LocalDateTime.parse(str.replace(' ', 'T')).toInstant(ZoneOffset.UTC).toEpochMilli() }.getOrNull()
+            ?: runCatching { LocalDate.parse(str).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli() }.getOrNull()
     }
 
     /**
@@ -129,6 +219,13 @@ object FeatureStoreEngine {
      */
     fun generateFeastPythonConfig(viewName: String): String {
         val view = registeredViews[viewName] ?: registeredViews.values.first()
+        val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
+        val rawEntity = view.entities.firstOrNull() ?: "user_id"
+        val entityVar = org.jormungandr.core.util.SecurityEscaper.sanitizePythonIdentifier(rawEntity)
+        val viewVar = "${org.jormungandr.core.util.SecurityEscaper.sanitizePythonIdentifier(view.name)}_view"
+        val safeViewName = escPy(view.name)
+        val safeEntityName = escPy(rawEntity)
+        val pyOnline = if (view.isOnlineEnabled) "True" else "False"
         return """
 # ==============================================================================
 # Jörmungandr Feast Feature Store Definition
@@ -138,28 +235,28 @@ from feast import Entity, FeatureView, Field, FileSource, ValueType
 from feast.types import Float32, Int64, String, Bool
 
 # 1. Define Entity
-${view.entities.firstOrNull() ?: "user"} = Entity(
-    name="${view.entities.firstOrNull() ?: "user_id"}",
-    join_keys=["${view.entities.firstOrNull() ?: "user_id"}"],
+$entityVar = Entity(
+    name="$safeEntityName",
+    join_keys=["$safeEntityName"],
     description="Primary join key for point-in-time retrieval"
 )
 
 # 2. Define Batch Source
 source = FileSource(
-    path="data/${view.name}.parquet",
+    path="data/$safeViewName.parquet",
     timestamp_field="event_timestamp",
     created_timestamp_column="created_timestamp"
 )
 
 # 3. Define Feature View
-${view.name}_view = FeatureView(
-    name="${view.name}",
-    entities=[${view.entities.firstOrNull() ?: "user"}],
+$viewVar = FeatureView(
+    name="$safeViewName",
+    entities=[$entityVar],
     ttl=timedelta(seconds=${view.ttlSeconds}),
     schema=[
-${view.features.joinToString(",\n") { "        Field(name=\"${it.name}\", dtype=${mapToFeastType(it.dataType)})" }}
+${view.features.joinToString(",\n") { "        Field(name=\"${escPy(it.name)}\", dtype=${mapToFeastType(it.dataType)})" }}
     ],
-    online=${view.isOnlineEnabled},
+    online=$pyOnline,
     source=source
 )
         """.trimIndent()
@@ -167,6 +264,10 @@ ${view.features.joinToString(",\n") { "        Field(name=\"${it.name}\", dtype=
 
     fun generateHopsworksPythonConfig(viewName: String): String {
         val view = registeredViews[viewName] ?: registeredViews.values.first()
+        val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
+        val safeViewName = escPy(view.name)
+        val safeEntityName = escPy(view.entities.firstOrNull() ?: "user_id")
+        val pyOnline = if (view.isOnlineEnabled) "True" else "False"
         return """
 # ==============================================================================
 # Jörmungandr Hopsworks Feature Store Definition
@@ -178,15 +279,15 @@ fs = project.get_feature_store()
 
 # Create or get feature group
 feature_group = fs.get_or_create_feature_group(
-    name="${view.name}",
+    name="$safeViewName",
     version=1,
-    primary_key=["${view.entities.firstOrNull() ?: "user_id"}"],
+    primary_key=["$safeEntityName"],
     event_time="event_timestamp",
-    description="Managed feature group for ${view.name} time-travel queries",
-    online_enabled=${view.isOnlineEnabled}
+    description="Managed feature group for $safeViewName time-travel queries",
+    online_enabled=$pyOnline
 )
 
-print(f"[+] Hopsworks Feature Group '${view.name}' configured successfully.")
+print("[+] Hopsworks Feature Group '$safeViewName' configured successfully.")
         """.trimIndent()
     }
 
@@ -228,7 +329,42 @@ print(f"[+] Hopsworks Feature Group '${view.name}' configured successfully.")
             sourceTable = "risk_eval_lake"
         )
 
-        registerFeatureView(behaviorView)
-        registerFeatureView(riskView)
+        registerFeatureView(behaviorView, seedBehaviorData())
+        registerFeatureView(riskView, seedRiskData())
+    }
+
+    private fun seedBehaviorData(): DataFrame {
+        val cols = listOf(
+            "user_id" to DataTypeCategory.INTEGER,
+            "event_timestamp" to DataTypeCategory.INTEGER,
+            "avg_transaction_amount_30d" to DataTypeCategory.FLOAT,
+            "login_count_7d" to DataTypeCategory.INTEGER,
+            "is_premium_subscriber" to DataTypeCategory.BOOLEAN
+        )
+        // Multiple historical snapshots per user_id so As-Of lookup selects latest record <= t_obs
+        val rows = listOf(
+            listOf(101L, 1599900000L, 42.50, 6L, true),
+            listOf(101L, 1600000000L, 45.20, 8L, true),
+            listOf(101L, 1600500000L, 99.90, 22L, true), // future relative to 1600000000 -> must NOT leak!
+            listOf(102L, 1599950000L, 28.40, 3L, false),
+            listOf(102L, 1600000080L, 31.75, 4L, false),
+            listOf(103L, 1600000150L, 112.10, 14L, true)
+        )
+        return DataFrame.buildWithStatistics("customer_behavior_features_store", cols, rows)
+    }
+
+    private fun seedRiskData(): DataFrame {
+        val cols = listOf(
+            "user_id" to DataTypeCategory.INTEGER,
+            "event_timestamp" to DataTypeCategory.INTEGER,
+            "risk_score" to DataTypeCategory.FLOAT,
+            "chargeback_count_90d" to DataTypeCategory.INTEGER
+        )
+        val rows = listOf(
+            listOf(101L, 1599900000L, 0.14, 0L),
+            listOf(102L, 1600000050L, 0.42, 1L),
+            listOf(103L, 1600000100L, 0.08, 0L)
+        )
+        return DataFrame.buildWithStatistics("credit_risk_features_store", cols, rows)
     }
 }

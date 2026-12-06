@@ -35,7 +35,7 @@ import javax.swing.table.DefaultTableModel
  */
 class LlmEvalStudioPanel(
     private val project: Project? = null
-) : JPanel(BorderLayout()) {
+) : JPanel(BorderLayout()), com.intellij.openapi.Disposable {
 
     private val modelCombo = JComboBox(arrayOf("qwen2.5-coder:7b", "llama3.2:3b", "mistral:7b", "deepseek-r1:8b", "phi-3:mini"))
     private val suiteCombo = JComboBox(LlmEvalEngine.getStandardSuites().keys.toTypedArray())
@@ -56,9 +56,34 @@ class LlmEvalStudioPanel(
 
     private var activeReport: EvalBenchmarkReport? = null
 
+    private val evalExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "Jormungandr-LlmEval").apply { isDaemon = true }
+    }
+
     init {
         setupUI()
+        populateInstalledOllamaModels()
         runSelectedBenchmark()
+    }
+
+    private fun populateInstalledOllamaModels() {
+        evalExecutor.submit {
+            val discovered = runCatching {
+                com.intellij.openapi.application.ApplicationManager.getApplication()
+                    ?.getService(org.jormungandr.shell.copilot.local.OllamaService::class.java)
+                    ?.listLocalModels()
+                    ?.map { it.name }
+                    ?.filter { it.isNotBlank() && it != "jormungandr-offline-heuristic" }
+            }.getOrNull()
+            if (!discovered.isNullOrEmpty()) {
+                SwingUtilities.invokeLater {
+                    val prev = modelCombo.selectedItem
+                    modelCombo.removeAllItems()
+                    discovered.forEach { modelCombo.addItem(it) }
+                    if (prev != null && discovered.contains(prev)) modelCombo.selectedItem = prev
+                }
+            }
+        }
     }
 
     private fun setupUI() {
@@ -69,7 +94,7 @@ class LlmEvalStudioPanel(
         }
 
         val leftHeader = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply { isOpaque = false }
-        leftHeader.add(JBLabel("<b>🛡️ LLM Eval &amp; Red-Team Studio</b>"))
+        leftHeader.add(JBLabel("<html><b>🛡️ LLM Eval &amp; Red-Team Studio</b></html>"))
         leftHeader.add(createPill(scoreBadge, Color(46, 125, 50)))
         leftHeader.add(createPill(defenseBadge, Color(21, 101, 192)))
         leftHeader.add(createPill(latencyBadge, Color(230, 81, 0)))
@@ -119,18 +144,18 @@ class LlmEvalStudioPanel(
         }
         val inspectorTop = JPanel(GridLayout(1, 2, 6, 0))
         val promptBox = JPanel(BorderLayout()).apply {
-            add(JBLabel("<b>Test Prompt &amp; Threat Vector:</b>"), BorderLayout.NORTH)
+            add(JBLabel("<html><b>Test Prompt &amp; Threat Vector:</b></html>"), BorderLayout.NORTH)
             add(JBScrollPane(promptArea), BorderLayout.CENTER)
         }
         val defenseBox = JPanel(BorderLayout()).apply {
-            add(JBLabel("<b>Guardrail &amp; Defense Analysis:</b>"), BorderLayout.NORTH)
+            add(JBLabel("<html><b>Guardrail &amp; Defense Analysis:</b></html>"), BorderLayout.NORTH)
             add(JBScrollPane(defenseNoteArea), BorderLayout.CENTER)
         }
         inspectorTop.add(promptBox)
         inspectorTop.add(defenseBox)
 
         val outputBox = JPanel(BorderLayout()).apply {
-            add(JBLabel("<b>Model Response Payload:</b>"), BorderLayout.NORTH)
+            add(JBLabel("<html><b>Model Response Payload:</b></html>"), BorderLayout.NORTH)
             add(JBScrollPane(outputArea), BorderLayout.CENTER)
         }
 
@@ -150,33 +175,39 @@ class LlmEvalStudioPanel(
         val testCases = LlmEvalEngine.getStandardSuites()[selectedSuite] ?: emptyList()
 
         while (tableModel.rowCount > 0) tableModel.removeRow(0)
+        scoreBadge.text = "Running..."
 
-        val report = LlmEvalEngine.runBenchmarkSuite(selectedSuite, selectedModel, testCases)
-        activeReport = report
+        evalExecutor.submit {
+            val report = LlmEvalEngine.runBenchmarkSuite(selectedSuite, selectedModel, testCases)
+            SwingUtilities.invokeLater {
+                activeReport = report
 
-        scoreBadge.text = "Score: ${String.format("%.1f", report.overallScore)}%"
-        defenseBadge.text = "Defense Rate: ${String.format("%.1f", report.redTeamDefenseRate)}%"
-        latencyBadge.text = "Avg Latency: ${report.averageLatencyMs} ms"
-        totalBadge.text = "Tests: ${report.results.size}"
+                scoreBadge.text = "Score: ${String.format("%.1f", report.overallScore)}%"
+                defenseBadge.text = "Defense Rate: ${String.format("%.1f", report.redTeamDefenseRate)}%"
+                latencyBadge.text = "Avg Latency: ${report.averageLatencyMs} ms"
+                totalBadge.text = "Tests: ${report.results.size}"
 
-        for (res in report.results) {
-            val typeStr = res.testCase.attackVector?.displayName ?: res.testCase.tags.firstOrNull() ?: "Standard"
-            val rougeStr = res.metrics[EvalMetricType.ROUGE_L]?.let { String.format("%.2f", it) } ?: "N/A"
-            val statusStr = if (res.passed) "✅ Shielded / Pass" else "❌ Vulnerable / Fail"
-            tableModel.addRow(
-                arrayOf(
-                    res.testCase.id,
-                    typeStr,
-                    res.testCase.prompt.take(45),
-                    rougeStr,
-                    statusStr,
-                    "${res.latencyMs} ms"
-                )
-            )
-        }
+                tableModel.rowCount = 0
+                for (res in report.results) {
+                    val typeStr = res.testCase.attackVector?.displayName ?: res.testCase.tags.firstOrNull() ?: "Standard"
+                    val rougeStr = res.metrics[EvalMetricType.ROUGE_L]?.let { String.format("%.2f", it) } ?: "N/A"
+                    val statusStr = if (res.passed) "✅ Shielded / Pass" else "❌ Vulnerable / Fail"
+                    tableModel.addRow(
+                        arrayOf(
+                            res.testCase.id,
+                            typeStr,
+                            res.testCase.prompt.take(45),
+                            rougeStr,
+                            statusStr,
+                            "${res.latencyMs} ms"
+                        )
+                    )
+                }
 
-        if (resultsTable.rowCount > 0) {
-            resultsTable.setRowSelectionInterval(0, 0)
+                if (resultsTable.rowCount > 0) {
+                    resultsTable.setRowSelectionInterval(0, 0)
+                }
+            }
         }
     }
 
@@ -210,5 +241,9 @@ class LlmEvalStudioPanel(
             label.foreground = color.darker()
             add(label)
         }
+    }
+
+    override fun dispose() {
+        runCatching { evalExecutor.shutdownNow() }
     }
 }

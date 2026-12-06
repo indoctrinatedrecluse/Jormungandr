@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Jörmungandr Run & Dependency Verification Script for Windows (PowerShell).
 
@@ -206,7 +206,7 @@ if (-not $SkipCheck) {
     $packagesDir = Join-Path $validJdkHome "Packages"
     if (-not (Test-Path $packagesDir)) {
         try {
-            New-Item -ItemType Directory -Path $packagesDir -Force -ErrorAction SilentlyContinue | Out-Null
+            New-Item -ItemType Directory -Path $packagesDir -Force -ErrorAction Stop | Out-Null
             Write-Fixed "Created '$packagesDir' to prevent Ant/Javac2 bytecode instrumenter failure."
         } catch {
             Write-Warn "Could not create '$packagesDir' (permission restricted). If build fails on Javac2, run PowerShell as Administrator once."
@@ -321,17 +321,28 @@ if ($RunOnly) {
 # ---------------------------------------------------------------------------
 # Sandbox EULA & First-Run Initialization
 # ---------------------------------------------------------------------------
+function Write-Utf8NoBom {
+    param([string]$Path, [string]$Content)
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
+}
+
 function Initialize-SandboxEula {
     param([string]$ProjectRoot)
 
     Write-Host "`n--- Initializing Sandbox EULA & First-Run Configuration ---" -ForegroundColor White
 
     $platformVer = "2024.3.2"
+    $pluginVer = "1.7.0"
     $propsFile = Join-Path $ProjectRoot "gradle.properties"
     if (Test-Path $propsFile) {
         $verLine = Get-Content $propsFile | Where-Object { $_ -match '^platformVersion\s*=\s*(.+)$' } | Select-Object -First 1
         if ($verLine) {
             $platformVer = $Matches[1].Trim()
+        }
+        $plugLine = Get-Content $propsFile | Where-Object { $_ -match '^pluginVersion\s*=\s*(.+)$' } | Select-Object -First 1
+        if ($plugLine) {
+            $pluginVer = $Matches[1].Trim()
         }
     }
 
@@ -361,8 +372,8 @@ function Initialize-SandboxEula {
                 (Join-Path $cfgDir "idea\consentOptions")
             ) | ForEach-Object {
                 if (-not (Test-Path $_)) { New-Item -ItemType Directory -Path $_ -Force | Out-Null }
-                Set-Content -Path (Join-Path $_ "accepted") -Value $acceptedStr -Encoding UTF8
-                Set-Content -Path (Join-Path $_ "cached") -Value $cachedJson -Encoding UTF8
+                Write-Utf8NoBom -Path (Join-Path $_ "accepted") -Content $acceptedStr
+                Write-Utf8NoBom -Path (Join-Path $_ "cached") -Content $cachedJson
             }
             Write-Ok "Pre-configured consent options in: $cfgDir"
 
@@ -383,7 +394,7 @@ function Initialize-SandboxEula {
     "ask.about.tip.of.the.day": "false",
     "show.tips.on.startup": "false",
 "@
-                    Set-Content -Path $otherXmlFile -Value $xmlContent -Encoding UTF8
+                    Write-Utf8NoBom -Path $otherXmlFile -Content $xmlContent
                     Write-Ok "Updated EUA properties in: $otherXmlFile"
                 }
             } else {
@@ -400,7 +411,7 @@ function Initialize-SandboxEula {
 }]]></component>
 </application>
 "@
-                Set-Content -Path $otherXmlFile -Value $otherXmlContent -Encoding UTF8
+                Write-Utf8NoBom -Path $otherXmlFile -Content $otherXmlContent
                 Write-Ok "Created EUA configuration in: $otherXmlFile"
             }
 
@@ -413,7 +424,7 @@ function Initialize-SandboxEula {
   </component>
 </application>
 "@
-                Set-Content -Path $generalLocalFile -Value $generalLocalContent -Encoding UTF8
+                Write-Utf8NoBom -Path $generalLocalFile -Content $generalLocalContent
                 Write-Ok "Created startup tips configuration in: $generalLocalFile"
             }
         } catch {
@@ -433,8 +444,8 @@ function Initialize-SandboxEula {
         ) | ForEach-Object {
             try {
                 if (-not (Test-Path $_)) { New-Item -ItemType Directory -Path $_ -Force | Out-Null }
-                Set-Content -Path (Join-Path $_ "accepted") -Value $acceptedStr -Encoding UTF8
-                Set-Content -Path (Join-Path $_ "cached") -Value $cachedJson -Encoding UTF8
+                Write-Utf8NoBom -Path (Join-Path $_ "accepted") -Content $acceptedStr
+                Write-Utf8NoBom -Path (Join-Path $_ "cached") -Content $cachedJson
             } catch {}
         }
     }
@@ -454,7 +465,7 @@ function Initialize-SandboxEula {
             Set-ItemProperty -Path $path -Name "eua_accepted_version" -Value "2.0" -Force
             Set-ItemProperty -Path $path -Name "privacy_policy_accepted_version" -Value "2.0" -Force
             Set-ItemProperty -Path $path -Name "vendor" -Value "indoctrinatedrecluse" -Force
-            Set-ItemProperty -Path $path -Name "version" -Value "1.0.0" -Force
+            Set-ItemProperty -Path $path -Name "version" -Value $pluginVer -Force
         } catch {
             Write-Warn "Could not write Jörmungandr registry key $path (non-fatal): $_"
         }
@@ -509,7 +520,9 @@ if ($Test) {
 
     if ($Task -eq ":modules:platform-shell:runIde") {
         Write-Info "Launching existing binary directly via native launcher (launch_ide.ps1)..."
-        & (Join-Path $ScriptDir "launch_ide.ps1") @ExtraArgs
+        $launchArgs = @{}
+        if ($ExtraArgs -contains "-Console") { $launchArgs["Console"] = $true }
+        & (Join-Path $ScriptDir "launch_ide.ps1") @launchArgs
         exit $LASTEXITCODE
     }
 

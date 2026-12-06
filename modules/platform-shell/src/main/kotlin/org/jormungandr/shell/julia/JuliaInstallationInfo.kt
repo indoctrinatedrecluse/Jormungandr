@@ -58,9 +58,11 @@ data class JuliaInstallationInfo(
         }
 
         fun simulated(): JuliaInstallationInfo {
+            val homeDepot = System.getenv("JULIA_DEPOT_PATH")
+                ?: (System.getProperty("user.home") + java.io.File.separator + ".julia")
             return JuliaInstallationInfo(
                 executablePath = "julia",
-                homePath = "C:\\Users\\RECLUSE\\.julia",
+                homePath = homeDepot,
                 version = "Julia Version 1.10.4",
                 installedPackages = setOf(
                     "DataFrames",

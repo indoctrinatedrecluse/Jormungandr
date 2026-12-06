@@ -1,23 +1,29 @@
 package org.jormungandr.database.nosql.mongo
 
 import com.google.gson.*
+import com.mongodb.ConnectionString
+import com.mongodb.MongoClientSettings
+import com.mongodb.client.MongoClient
+import com.mongodb.client.MongoClients
+import org.bson.Document
+import org.bson.conversions.Bson
 import org.jormungandr.database.model.ConnectionConfig
 import org.jormungandr.dataframe.model.DataFrame
 import org.jormungandr.dataframe.model.DataTypeCategory
-import java.net.InetSocketAddress
-import java.net.Socket
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /**
- * MongoDB document database engine supporting collections inspection,
- * JSON queries, aggregation pipelines, document manipulation, and DataFrame conversion.
+ * MongoDB document database engine supporting live MongoDB Sync Driver operations
+ * (collections, BSON queries, aggregation pipelines, CRUD) alongside built-in local mode.
  */
 object MongoEngine {
 
     private val gson = GsonBuilder().setPrettyPrinting().create()
-
-    // In-memory document storage keyed by "db:collection"
     private val documentStore = ConcurrentHashMap<String, MutableList<JsonObject>>()
+    private val activeClients = ConcurrentHashMap<String, MongoClient>()
 
     init {
         seedSampleData()
@@ -62,29 +68,80 @@ object MongoEngine {
         return JsonParser.parseString(json).asJsonObject
     }
 
-    fun testConnection(config: ConnectionConfig): Boolean {
-        return runCatching {
-            Socket().use { socket ->
-                socket.connect(InetSocketAddress(config.host, config.port), 1500)
-                socket.isConnected
-            }
-        }.getOrElse {
-            // If offline, fallback to built-in simulated MongoDB engine
-            true
+    private fun buildMongoUri(config: ConnectionConfig): String {
+        val rawCustom = config.customJdbcUrl?.trim().orEmpty()
+        if (rawCustom.startsWith("mongodb://") || rawCustom.startsWith("mongodb+srv://")) {
+            return rawCustom
+        }
+        val host = config.host.ifBlank { "127.0.0.1" }
+        val port = config.port.takeIf { it in 1..65535 } ?: 27017
+        val pwd = config.resolvePassword()
+        val authPart = if (config.username.isNotBlank()) {
+            val encUser = URLEncoder.encode(config.username, StandardCharsets.UTF_8)
+            val encPwd = if (pwd.isNotEmpty()) ":" + URLEncoder.encode(pwd, StandardCharsets.UTF_8) else ""
+            "$encUser$encPwd@"
+        } else ""
+        val db = config.databaseName.ifBlank { "admin" }
+        return "mongodb://$authPart$host:$port/$db"
+    }
+
+    private fun getOrCreateClient(config: ConnectionConfig): MongoClient {
+        return activeClients.computeIfAbsent(config.id) {
+            val settings = MongoClientSettings.builder()
+                .applyConnectionString(ConnectionString(buildMongoUri(config)))
+                .applyToClusterSettings { it.serverSelectionTimeout(3, TimeUnit.SECONDS) }
+                .applyToSocketSettings {
+                    it.connectTimeout(3, TimeUnit.SECONDS)
+                    it.readTimeout(6, TimeUnit.SECONDS)
+                }
+                .build()
+            MongoClients.create(settings)
         }
     }
 
+    fun disconnect(configId: String) {
+        activeClients.remove(configId)?.let { runCatching { it.close() } }
+    }
+
+    fun closeAll() {
+        activeClients.values.forEach { runCatching { it.close() } }
+        activeClients.clear()
+    }
+
+    fun testConnection(config: ConnectionConfig): Boolean {
+        return runCatching {
+            val client = MongoClients.create(
+                MongoClientSettings.builder()
+                    .applyConnectionString(ConnectionString(buildMongoUri(config)))
+                    .applyToClusterSettings { it.serverSelectionTimeout(2, TimeUnit.SECONDS) }
+                    .applyToSocketSettings { it.connectTimeout(2, TimeUnit.SECONDS) }
+                    .build()
+            )
+            client.use { c ->
+                val dbName = config.databaseName.ifBlank { "admin" }
+                c.getDatabase(dbName).runCommand(Document("ping", 1))
+                true
+            }
+        }.getOrDefault(false)
+    }
+
     fun connect(config: ConnectionConfig) {
-        // Connection initialized
+        getOrCreateClient(config)
     }
 
     fun listDatabases(config: ConnectionConfig? = null): List<String> {
+        if (config != null && (config.host.isNotBlank() || !config.customJdbcUrl.isNullOrBlank())) {
+            return getOrCreateClient(config).listDatabaseNames().into(mutableListOf())
+        }
         val dbs = documentStore.keys.map { it.substringBefore(":") }.distinct().toMutableList()
         if (!dbs.contains("admin")) dbs.add(0, "admin")
         return dbs
     }
 
     fun listCollections(config: ConnectionConfig? = null, database: String): List<String> {
+        if (config != null && (config.host.isNotBlank() || !config.customJdbcUrl.isNullOrBlank())) {
+            return getOrCreateClient(config).getDatabase(database).listCollectionNames().into(mutableListOf()).sorted()
+        }
         return documentStore.keys
             .filter { it.startsWith("$database:") }
             .map { it.substringAfter(":") }
@@ -99,6 +156,16 @@ object MongoEngine {
         projectionJson: String = "{}",
         limit: Int = 100
     ): List<JsonObject> {
+        if (config != null && (config.host.isNotBlank() || !config.customJdbcUrl.isNullOrBlank())) {
+            val filterDoc = Document.parse(filterJson.ifBlank { "{}" })
+            val projDoc = Document.parse(projectionJson.ifBlank { "{}" })
+            val coll = getOrCreateClient(config).getDatabase(database).getCollection(collection)
+            val cursor = coll.find(filterDoc)
+            if (projDoc.isNotEmpty()) cursor.projection(projDoc)
+            cursor.limit(limit.coerceAtLeast(1))
+            return cursor.into(mutableListOf()).map { parseObject(it.toJson()) }
+        }
+
         val store = documentStore["$database:$collection"] ?: mutableListOf()
         val filterObj = runCatching {
             val el = JsonParser.parseString(filterJson.ifBlank { "{}" })
@@ -122,6 +189,15 @@ object MongoEngine {
         collection: String,
         pipelineJson: String
     ): List<JsonObject> {
+        if (config != null && (config.host.isNotBlank() || !config.customJdbcUrl.isNullOrBlank())) {
+            val arr = JsonParser.parseString(pipelineJson.ifBlank { "[]" }).asJsonArray
+            val bsonPipeline: List<Bson> = arr.mapNotNull { el ->
+                if (el.isJsonObject) Document.parse(el.toString()) else null
+            }
+            val coll = getOrCreateClient(config).getDatabase(database).getCollection(collection)
+            return coll.aggregate(bsonPipeline).into(mutableListOf()).map { parseObject(it.toJson()) }
+        }
+
         var current = (documentStore["$database:$collection"] ?: mutableListOf()).toList()
 
         val pipeline = runCatching {
@@ -164,6 +240,10 @@ object MongoEngine {
         collection: String,
         filterJson: String = "{}"
     ): Long {
+        if (config != null && (config.host.isNotBlank() || !config.customJdbcUrl.isNullOrBlank())) {
+            val coll = getOrCreateClient(config).getDatabase(database).getCollection(collection)
+            return coll.countDocuments(Document.parse(filterJson.ifBlank { "{}" }))
+        }
         return find(config, database, collection, filterJson, "{}", 100000).size.toLong()
     }
 
@@ -173,6 +253,11 @@ object MongoEngine {
         collection: String,
         docJson: String
     ): String {
+        if (config != null && (config.host.isNotBlank() || !config.customJdbcUrl.isNullOrBlank())) {
+            val doc = Document.parse(docJson)
+            val res = getOrCreateClient(config).getDatabase(database).getCollection(collection).insertOne(doc)
+            return res.insertedId?.toString() ?: doc["_id"]?.toString() ?: ""
+        }
         val obj = JsonParser.parseString(docJson).asJsonObject
         if (!obj.has("_id")) {
             obj.addProperty("_id", "gen_" + System.currentTimeMillis())
@@ -188,6 +273,11 @@ object MongoEngine {
         collection: String,
         filterJson: String
     ): Int {
+        if (config != null && (config.host.isNotBlank() || !config.customJdbcUrl.isNullOrBlank())) {
+            val res = getOrCreateClient(config).getDatabase(database).getCollection(collection)
+                .deleteMany(Document.parse(filterJson.ifBlank { "{}" }))
+            return res.deletedCount.toInt()
+        }
         val list = documentStore["$database:$collection"] ?: return 0
         val filterObj = parseObject(filterJson.ifBlank { "{}" })
         val toRemove = list.filter { matchesFilter(it, filterObj) }

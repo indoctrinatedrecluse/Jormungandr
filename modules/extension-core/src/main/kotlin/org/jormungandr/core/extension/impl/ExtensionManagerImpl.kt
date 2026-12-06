@@ -38,9 +38,14 @@ class ExtensionManagerImpl(
 
     override fun registerExtension(extension: JormungandrExtension) {
         check(!isDisposed) { "ExtensionManager is already disposed." }
-        extensionMap[extension.id] = extension
-        // Register extension as child Disposable of ExtensionManager
-        Disposer.register(this, extension)
+        val previous = extensionMap.put(extension.id, extension)
+        if (previous != null && previous !== extension) {
+            runCatching { Disposer.dispose(previous) }
+        }
+        // Register extension as child Disposable of ExtensionManager once
+        if (previous !== extension) {
+            Disposer.register(this, extension)
+        }
         _loadedExtensions.value = extensionMap.toMap()
         LOG.info("Registered extension: ${extension.id.value} (v${extension.metadata.version})")
     }
@@ -98,7 +103,8 @@ class ExtensionManagerImpl(
 
     override suspend fun trimAllMemory(level: MemoryPressureLevel) {
         LOG.warn("Memory pressure detected ($level). Trimming active extension memory buffers...")
-        for ((id, ext) in extensionMap) {
+        val snapshot = extensionMap.entries.toList()
+        for ((id, ext) in snapshot) {
             if (ext.state == ExtensionState.ACTIVE || ext.state == ExtensionState.PAUSED) {
                 runCatching {
                     ext.trimMemory(level)

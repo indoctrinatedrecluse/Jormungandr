@@ -200,7 +200,7 @@ class RemoteKernelConnectionDialog(
                 nameField.text = "AWS EC2 GPU Instance"
                 urlField.text = "http://localhost:8888"
                 sshCheckbox.isSelected = true
-                sshHostField.text = "ec2-user@ec2-instance.compute.amazonaws.com"
+                sshHostField.text = "ec2-instance.compute.amazonaws.com"
                 sshUserField.text = "ec2-user"
                 sshKeyField.text = "~/.ssh/my-key.pem"
             }

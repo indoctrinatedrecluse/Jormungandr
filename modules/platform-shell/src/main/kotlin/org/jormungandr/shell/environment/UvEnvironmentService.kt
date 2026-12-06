@@ -156,21 +156,38 @@ class UvEnvironmentService {
     }
 
     /**
-     * Adds and installs packages using `uv pip install` or `uv add`.
+     * Adds and installs packages using `uv pip install` or `pip install`.
+     * Rejects CLI flags (e.g. `--index-url`, `-e`) to prevent option injection.
      */
     fun installPackages(projectDir: File, packages: List<String>): ProcessExecutionResult {
         if (packages.isEmpty()) return ProcessExecutionResult(0, "", "")
 
+        val pep508Regex = Regex("^[A-Za-z0-9][A-Za-z0-9._\\[\\],<>=!~\\-]*$")
+        val sanitized = mutableListOf<String>()
+        for (raw in packages) {
+            val pkg = raw.trim()
+            if (pkg.isEmpty()) continue
+            if (pkg.startsWith("-") || !pep508Regex.matches(pkg)) {
+                return ProcessExecutionResult(
+                    exitCode = 1,
+                    stdout = "",
+                    stderr = "Rejected unsafe or invalid package specifier: '$raw'"
+                )
+            }
+            sanitized.add(pkg)
+        }
+        if (sanitized.isEmpty()) return ProcessExecutionResult(0, "", "")
+
         val uv = findUvExecutable()
         val venvDir = findProjectVenv(projectDir)
         val commands = if (uv != null) {
-            listOf(uv, "pip", "install") + packages
+            listOf(uv, "pip", "install", "--") + sanitized
         } else {
             val pythonExe = venvDir?.let { findVenvPython(it).absolutePath } ?: findSystemPython()
-            listOf(pythonExe, "-m", "pip", "install") + packages
+            listOf(pythonExe, "-m", "pip", "install", "--") + sanitized
         }
 
-        LOG.info("Installing packages in ${projectDir.absolutePath}: ${packages.joinToString(", ")}")
+        LOG.info("Installing packages in ${projectDir.absolutePath}: ${sanitized.joinToString(", ")}")
         return executeProcess(commands, projectDir, 60)
     }
 
@@ -293,14 +310,20 @@ class UvEnvironmentService {
             pb.redirectErrorStream(false)
             val process = pb.start()
 
-            val stdoutStream = process.inputStream.bufferedReader().use { it.readText() }
-            val stderrStream = process.errorStream.bufferedReader().use { it.readText() }
+            var stdoutStream = ""
+            var stderrStream = ""
+            val outThread = Thread { runCatching { stdoutStream = process.inputStream.bufferedReader().use { it.readText() } } }.apply { isDaemon = true; start() }
+            val errThread = Thread { runCatching { stderrStream = process.errorStream.bufferedReader().use { it.readText() } } }.apply { isDaemon = true; start() }
 
             val completed = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
             if (!completed) {
                 process.destroyForcibly()
+                outThread.join(500)
+                errThread.join(500)
                 ProcessExecutionResult(-1, stdoutStream, "Process timed out after $timeoutSeconds seconds")
             } else {
+                outThread.join(2000)
+                errThread.join(2000)
                 ProcessExecutionResult(process.exitValue(), stdoutStream, stderrStream)
             }
         } catch (e: Exception) {

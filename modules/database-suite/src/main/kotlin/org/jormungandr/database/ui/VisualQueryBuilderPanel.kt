@@ -812,18 +812,26 @@ class VisualQueryBuilderPanel(
 
         statusLabel.text = "Executing visual query..."
         val startTime = System.currentTimeMillis()
+        val limit = queryModel.limit
 
-        SwingUtilities.invokeLater {
-            val result = SqlQueryExecutor.execute(conn, sql, maxRows = queryModel.limit)
+        java.util.concurrent.CompletableFuture.supplyAsync {
+            SqlQueryExecutor.execute(conn, sql, maxRows = limit)
+        }.whenComplete { result, err ->
             val elapsed = System.currentTimeMillis() - startTime
-
-            if (result.isSuccess && result.dataFrame != null) {
-                gridPanel.dataFrame = result.dataFrame
-                statusLabel.text = "Query completed in ${elapsed}ms (${result.dataFrame.rowCount} rows, ${result.dataFrame.columnCount} columns)"
-                statusLabel.foreground = Color(20, 120, 20)
-            } else {
-                statusLabel.text = "Error: ${result.errorMessage ?: "Query failed"}"
-                statusLabel.foreground = Color(180, 40, 40)
+            SwingUtilities.invokeLater {
+                if (err != null || result == null) {
+                    statusLabel.text = "Error: ${err?.message ?: "Query execution failed"}"
+                    statusLabel.foreground = Color(180, 40, 40)
+                    return@invokeLater
+                }
+                if (result.isSuccess && result.dataFrame != null) {
+                    gridPanel.dataFrame = result.dataFrame
+                    statusLabel.text = "Query completed in ${elapsed}ms (${result.dataFrame.rowCount} rows, ${result.dataFrame.columnCount} columns)"
+                    statusLabel.foreground = Color(20, 120, 20)
+                } else {
+                    statusLabel.text = "Error: ${result.errorMessage ?: "Query failed"}"
+                    statusLabel.foreground = Color(180, 40, 40)
+                }
             }
         }
     }

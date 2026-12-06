@@ -166,7 +166,10 @@ class DataFrameChartView(
 
         val points = mutableListOf<Pair<String, Double>>()
         val rawYValues = mutableListOf<Double>()
-        for (row in dataFrame.rows) {
+        val maxChartPoints = 2500
+        val step = if (dataFrame.rows.size > maxChartPoints) dataFrame.rows.size / maxChartPoints else 1
+        for (i in dataFrame.rows.indices step step) {
+            val row = dataFrame.rows[i]
             val xVal = row.getOrNull(xIdx)?.toString() ?: ""
             val yRaw = row.getOrNull(yIdx)
             val yVal = when (yRaw) {

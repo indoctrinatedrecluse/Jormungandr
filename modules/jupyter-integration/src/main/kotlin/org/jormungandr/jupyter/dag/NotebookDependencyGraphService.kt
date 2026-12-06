@@ -99,20 +99,22 @@ object NotebookDependencyGraphService {
     )
 
     /**
-     * Extracts variables defined and referenced in a Python code block.
+     * Extracts variables defined and referenced in a Python code block,
+     * ignoring string literals, comments, and member attribute lookups (`obj.attr`).
      */
     fun extractVariables(source: String): Pair<Set<String>, Set<String>> {
         val defs = mutableSetOf<String>()
         val uses = mutableSetOf<String>()
+        val cleanedSource = stripStringsAndComments(source)
 
-        val lines = source.lines()
+        val lines = cleanedSource.lines()
         for (rawLine in lines) {
             val line = rawLine.trim()
-            if (line.startsWith("#") || line.isBlank()) continue
+            if (line.isBlank() || line.startsWith("%") || line.startsWith("!")) continue
 
             // 1. Imports
             if (line.startsWith("import ")) {
-                val importPart = line.removePrefix("import ").split("#")[0].trim()
+                val importPart = line.removePrefix("import ").trim()
                 for (moduleToken in importPart.split(",")) {
                     val parts = moduleToken.trim().split(Regex("""\s+as\s+"""))
                     val alias = parts.last().trim().split(".")[0]
@@ -123,8 +125,7 @@ object NotebookDependencyGraphService {
             if (line.startsWith("from ")) {
                 val match = Regex("""from\s+[\w.]+\s+import\s+(.+)""").find(line)
                 if (match != null) {
-                    val importedNames = match.groupValues[1].split("#")[0]
-                    for (token in importedNames.split(",")) {
+                    for (token in match.groupValues[1].split(",")) {
                         val parts = token.trim().split(Regex("""\s+as\s+"""))
                         val alias = parts.last().trim()
                         if (isValidIdentifier(alias)) defs.add(alias)
@@ -133,35 +134,46 @@ object NotebookDependencyGraphService {
                 continue
             }
 
-            // 2. Function definitions
+            // 2. Function and class definitions
             if (line.startsWith("def ")) {
                 val fnName = line.removePrefix("def ").takeWhile { it != '(' && it != ' ' }
                 if (isValidIdentifier(fnName)) defs.add(fnName)
-            }
-
-            // 3. Class definitions
-            if (line.startsWith("class ")) {
+            } else if (line.startsWith("async def ")) {
+                val fnName = line.removePrefix("async def ").takeWhile { it != '(' && it != ' ' }
+                if (isValidIdentifier(fnName)) defs.add(fnName)
+            } else if (line.startsWith("class ")) {
                 val clsName = line.removePrefix("class ").takeWhile { it != '(' && it != ':' && it != ' ' }
                 if (isValidIdentifier(clsName)) defs.add(clsName)
             }
 
-            // 4. Assignments
-            if (line.contains("=") && !line.contains("==") && !line.contains("!=") && !line.contains("<=") && !line.contains(">=")) {
-                val left = line.substringBefore("=").trim()
-                if (!left.startsWith("if ") && !left.startsWith("while ") && !left.startsWith("def ")) {
-                    // Extract variable(s) on left hand side
-                    val lhsTokens = Regex("""[a-zA-Z_][a-zA-Z0-9_]*""").findAll(left).map { it.value }
-                    for (token in lhsTokens) {
-                        if (isValidIdentifier(token)) {
-                            defs.add(token)
-                        }
-                    }
-                }
+            // 3. Walrus operator (lhs := expr) and assignments (lhs = rhs)
+            Regex("""\b([a-zA-Z_][a-zA-Z0-9_]*)\s*:=""").findAll(line).forEach { m ->
+                val target = m.groupValues[1]
+                if (isValidIdentifier(target)) defs.add(target)
             }
 
-            // 5. Scan all identifiers for uses
-            val allTokens = Regex("""[a-zA-Z_][a-zA-Z0-9_]*""").findAll(line).map { it.value }
-            for (token in allTokens) {
+            val topEqIdx = findTopLevelAssignmentEquals(line)
+            if (topEqIdx > 0) {
+                val left = line.substring(0, topEqIdx).trim()
+                val right = line.substring(topEqIdx + 1).trim()
+                if (!left.startsWith("if ") && !left.startsWith("while ") && !left.startsWith("def ")) {
+                    // Only capture root targets (ignore subscript/attribute keys like df['col'] = ... or obj.attr)
+                    val lhsNoDot = Regex("""(?<!\.)\b([a-zA-Z_][a-zA-Z0-9_]*)\b""").findAll(left).map { it.groupValues[1] }
+                    for (token in lhsNoDot) {
+                        if (isValidIdentifier(token)) defs.add(token)
+                    }
+                }
+                // RHS references (excluding .attr accesses)
+                Regex("""(?<!\.)\b([a-zA-Z_][a-zA-Z0-9_]*)\b""").findAll(right).forEach { m ->
+                    val token = m.groupValues[1]
+                    if (isValidIdentifier(token) && token !in defs) uses.add(token)
+                }
+                continue
+            }
+
+            // 4. All other lines: capture bare identifier uses (not .attr)
+            Regex("""(?<!\.)\b([a-zA-Z_][a-zA-Z0-9_]*)\b""").findAll(line).forEach { m ->
+                val token = m.groupValues[1]
                 if (isValidIdentifier(token) && token !in defs) {
                     uses.add(token)
                 }
@@ -169,6 +181,69 @@ object NotebookDependencyGraphService {
         }
 
         return Pair(defs, uses)
+    }
+
+    private fun findTopLevelAssignmentEquals(line: String): Int {
+        var depth = 0
+        for (i in line.indices) {
+            when (line[i]) {
+                '(', '[', '{' -> depth++
+                ')', ']', '}' -> if (depth > 0) depth--
+                '=' -> if (depth == 0) {
+                    val prev = if (i > 0) line[i - 1] else ' '
+                    val next = if (i + 1 < line.length) line[i + 1] else ' '
+                    if (prev !in charArrayOf('=', '!', '<', '>', ':') && next != '=') {
+                        return i
+                    }
+                }
+            }
+        }
+        return -1
+    }
+
+    private fun stripStringsAndComments(source: String): String {
+        val sb = StringBuilder(source.length)
+        var i = 0
+        while (i < source.length) {
+            val ch = source[i]
+            if (ch == '#') {
+                while (i < source.length && source[i] != '\n') i++
+                continue
+            }
+            if ((ch == '\'' || ch == '"') && i + 2 < source.length && source[i + 1] == ch && source[i + 2] == ch) {
+                val quote = ch
+                i += 3
+                while (i < source.length) {
+                    if (source[i] == '\\') { i += 2; continue }
+                    if (i + 2 < source.length && source[i] == quote && source[i + 1] == quote && source[i + 2] == quote) {
+                        i += 3
+                        break
+                    }
+                    if (source[i] == '\n') sb.append('\n')
+                    i++
+                }
+                sb.append(" \"\" ")
+                continue
+            }
+            if (ch == '\'' || ch == '"') {
+                val quote = ch
+                i++
+                while (i < source.length) {
+                    if (source[i] == '\\') { i += 2; continue }
+                    if (source[i] == quote || source[i] == '\n') {
+                        if (source[i] == '\n') sb.append('\n')
+                        i++
+                        break
+                    }
+                    i++
+                }
+                sb.append(" \"\" ")
+                continue
+            }
+            sb.append(ch)
+            i++
+        }
+        return sb.toString()
     }
 
     private fun isValidIdentifier(token: String): Boolean {

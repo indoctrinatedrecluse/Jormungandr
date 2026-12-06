@@ -83,7 +83,7 @@ object ModelExplainabilityEngine {
         xMatrix: Array<DoubleArray>,
         maxSamples: Int = 100
     ): ExplainabilityReport {
-        val numFeatures = result.featureNames.size
+        val numFeatures = minOf(result.featureNames.size, xMatrix.firstOrNull()?.size ?: 0)
         val numRows = xMatrix.size
         if (numRows == 0 || numFeatures == 0) {
             return ExplainabilityReport(result.modelName, 0.0, emptyList(), emptyList(), emptyMap())
@@ -228,10 +228,13 @@ object ModelExplainabilityEngine {
         predictProba: (DoubleArray) -> Double, // Probability for target class
         maxSamples: Int = 100
     ): ExplainabilityReport {
-        val numFeatures = result.classLabels.size.coerceAtLeast(1)
         val numRows = xMatrix.size
-        val featureNames = (0 until (xMatrix.firstOrNull()?.size ?: 0)).map { "Feature_$it" }
-        val nFeats = featureNames.size
+        val nFeats = xMatrix.firstOrNull()?.size ?: 0
+        val featureNames = if (result.featureNames.size == nFeats && nFeats > 0) {
+            result.featureNames
+        } else {
+            (0 until nFeats).map { "Feature_$it" }
+        }
         if (numRows == 0 || nFeats == 0) {
             return ExplainabilityReport(result.modelName, 0.5, emptyList(), emptyList(), emptyMap())
         }
@@ -353,6 +356,10 @@ object ModelExplainabilityEngine {
      * Generates production-ready Python code utilizing SHAP and scikit-learn inspection.
      */
     fun generatePythonShapCode(modelName: String, featureNames: List<String>): String {
+        val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
+        val allFeaturesPy = featureNames.map { "'${escPy(it)}'" }
+        val topFeaturesPy = featureNames.take(4).map { "'${escPy(it)}'" }
+        val safeModelName = escPy(modelName)
         return """
             # Model Explainability & Attribution with SHAP & Partial Dependence
             import shap
@@ -366,7 +373,7 @@ object ModelExplainabilityEngine {
             
             # Global feature importance summary
             plt.figure(figsize=(10, 6))
-            shap.summary_plot(shap_values, X_test, feature_names=${featureNames.map { "'$it'" }})
+            shap.summary_plot(shap_values, X_test, feature_names=$allFeaturesPy)
             plt.tight_layout()
             plt.show()
             
@@ -381,11 +388,11 @@ object ModelExplainabilityEngine {
             PartialDependenceDisplay.from_estimator(
                 model,
                 X_train,
-                features=${featureNames.take(4).map { "'$it'" }},
+                features=$topFeaturesPy,
                 kind="both", # Shows both average PDP and individual ICE lines
                 ax=ax
             )
-            plt.suptitle("Partial Dependence (PDP) and ICE Curves - $modelName")
+            plt.suptitle("Partial Dependence (PDP) and ICE Curves - $safeModelName")
             plt.tight_layout()
             plt.show()
         """.trimIndent()

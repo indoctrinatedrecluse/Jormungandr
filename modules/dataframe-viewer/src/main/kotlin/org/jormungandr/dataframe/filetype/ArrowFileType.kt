@@ -20,7 +20,7 @@ class ArrowFileType private constructor() : FileType {
 
     override fun isBinary(): Boolean = true
 
-    override fun isReadOnly(): Boolean = false
+    override fun isReadOnly(): Boolean = true
 
     override fun getCharset(file: VirtualFile, content: ByteArray): String? = null
 

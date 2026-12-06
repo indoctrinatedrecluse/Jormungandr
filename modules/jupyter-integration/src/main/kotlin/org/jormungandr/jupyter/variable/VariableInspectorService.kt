@@ -115,14 +115,25 @@ class VariableInspectorService(private val project: Project) {
         }
     }
 
+    private fun requireSafeIdentifier(varName: String): String {
+        val trimmed = varName.trim()
+        require(Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(trimmed)) {
+            "Unsafe variable identifier: '$varName'"
+        }
+        return trimmed
+    }
+
     suspend fun exportVariableToCsv(session: KernelSession, varName: String): String? {
+        val safeVar = requireSafeIdentifier(varName)
+        val safePy = org.jormungandr.core.util.SecurityEscaper.escapePythonString(safeVar)
         val code = """
             try:
-                if hasattr($varName, 'to_csv'):
-                    print('__JG_CSV_START__\n' + $varName.to_csv(index=False) + '\n__JG_CSV_END__')
+                __v = globals().get("$safePy")
+                if __v is not None and hasattr(__v, 'to_csv'):
+                    print('__JG_CSV_START__\n' + __v.to_csv(index=False) + '\n__JG_CSV_END__')
                 else:
                     import pandas as pd
-                    print('__JG_CSV_START__\n' + pd.DataFrame($varName).to_csv(index=False) + '\n__JG_CSV_END__')
+                    print('__JG_CSV_START__\n' + pd.DataFrame(__v).to_csv(index=False) + '\n__JG_CSV_END__')
             except Exception as e:
                 print('__JG_CSV_ERR__' + str(e))
         """.trimIndent()
@@ -148,6 +159,8 @@ class VariableInspectorService(private val project: Project) {
     }
 
     suspend fun plotVariable(session: KernelSession, varName: String): java.awt.image.BufferedImage? {
+        val safeVar = requireSafeIdentifier(varName)
+        val safePy = org.jormungandr.core.util.SecurityEscaper.escapePythonString(safeVar)
         val code = """
             import io, base64
             try:
@@ -155,14 +168,14 @@ class VariableInspectorService(private val project: Project) {
                 matplotlib.use('Agg')
                 import matplotlib.pyplot as plt
                 plt.figure(figsize=(6, 4))
-                __v = globals().get('$varName')
+                __v = globals().get("$safePy")
                 if hasattr(__v, 'plot'):
                     __v.plot()
                 elif hasattr(__v, '__len__') and not isinstance(__v, (str, dict)):
                     plt.plot(__v)
                 else:
                     plt.plot([__v])
-                plt.title('Variable: $varName')
+                plt.title("Variable: $safePy")
                 plt.grid(True, linestyle='--', alpha=0.5)
                 __buf = io.BytesIO()
                 plt.savefig(__buf, format='png', bbox_inches='tight', dpi=100)
@@ -199,10 +212,12 @@ class VariableInspectorService(private val project: Project) {
     }
 
     suspend fun openVariableInDataFrameViewer(session: KernelSession, varName: String) {
+        val safeVar = requireSafeIdentifier(varName)
+        val safePy = org.jormungandr.core.util.SecurityEscaper.escapePythonString(safeVar)
         val triggerCode = """
             try:
                 import jormungandr
-                jormungandr.show_dataframe(globals().get('$varName'), title='Variable: $varName')
+                jormungandr.show_dataframe(globals().get("$safePy"), title="Variable: $safePy")
             except Exception as e:
                 print('Error launching DataFrame Viewer:', e)
         """.trimIndent()
@@ -210,12 +225,14 @@ class VariableInspectorService(private val project: Project) {
     }
 
     suspend fun inspectTensorDetails(session: KernelSession, varName: String): String? {
+        val safeVar = requireSafeIdentifier(varName)
+        val safePy = org.jormungandr.core.util.SecurityEscaper.escapePythonString(safeVar)
         val inspectCode = """
             try:
                 import json
-                __t = globals().get('$varName')
+                __t = globals().get("$safePy")
                 __res = {
-                    'name': '$varName',
+                    'name': "$safePy",
                     'type': str(type(__t).__name__),
                     'shape': str(list(__t.shape) if hasattr(__t, 'shape') else '-'),
                     'dtype': str(getattr(__t, 'dtype', '-')),
@@ -244,7 +261,9 @@ class VariableInspectorService(private val project: Project) {
     }
 
     suspend fun deleteVariable(session: KernelSession, varName: String) {
-        session.execute("try:\n    del globals()['$varName']\nexcept Exception:\n    pass") {}
+        val safeVar = requireSafeIdentifier(varName)
+        val safePy = org.jormungandr.core.util.SecurityEscaper.escapePythonString(safeVar)
+        session.execute("try:\n    del globals()[\"$safePy\"]\nexcept Exception:\n    pass") {}
         refresh(session)
     }
 

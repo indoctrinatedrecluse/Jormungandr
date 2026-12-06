@@ -129,4 +129,24 @@ class DataFrameSqlEngineTest {
         val badCol = DataFrameSqlEngine.execute("SELECT non_existent_col FROM df", salesDf)
         assertTrue(badCol is SqlExecutionResult.Error)
     }
+
+    @Test
+    fun `test quoted string literals with AND keyword and ORDER BY column containing DESC`() {
+        val trickyDf = DataFrame.buildWithStatistics(
+            "notes",
+            listOf("id" to DataTypeCategory.INTEGER, "description" to DataTypeCategory.STRING),
+            listOf(
+                listOf(1L, "Research AND Development"),
+                listOf(2L, "Sales & Support")
+            )
+        )
+        val res = DataFrameSqlEngine.execute(
+            "SELECT id, description FROM df WHERE description = 'Research AND Development' ORDER BY description DESC",
+            trickyDf
+        )
+        assertTrue(res is SqlExecutionResult.Success)
+        val df = (res as SqlExecutionResult.Success).dataFrame
+        assertEquals(1, df.rowCount)
+        assertEquals("Research AND Development", df.rows[0][1])
+    }
 }

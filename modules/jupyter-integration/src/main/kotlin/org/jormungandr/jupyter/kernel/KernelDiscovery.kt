@@ -81,8 +81,15 @@ object KernelDiscovery {
             val process = ProcessBuilder(pythonExe, "-m", "ipykernel", "--version")
                 .redirectErrorStream(true)
                 .start()
+            val drain = Thread { runCatching { process.inputStream.readAllBytes() } }.apply { isDaemon = true; start() }
             val completed = process.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)
-            completed && process.exitValue() == 0
+            if (!completed) {
+                process.destroyForcibly()
+                false
+            } else {
+                drain.join(500)
+                process.exitValue() == 0
+            }
         } catch (e: Exception) {
             false
         }

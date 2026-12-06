@@ -217,7 +217,7 @@ class DataFrameSqlPanel(
             }
             is SqlExecutionResult.Error -> {
                 lastResultDf = null
-                errorLabel.text = "<html><font color='#dc2626'><b>SQL Execution Error:</b></font><br/>${result.message}</html>"
+                errorLabel.text = "<html><font color='#dc2626'><b>SQL Execution Error:</b></font><br/>${org.jormungandr.core.util.SecurityEscaper.escapeHtml(result.message)}</html>"
                 statusLabel.text = "✕ Query failed"
                 statusLabel.foreground = Color(220, 38, 38)
                 resultsCardLayout.show(resultsContainer, "ERROR")

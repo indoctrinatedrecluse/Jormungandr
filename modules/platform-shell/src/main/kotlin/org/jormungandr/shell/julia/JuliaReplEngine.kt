@@ -80,25 +80,68 @@ class JuliaReplEngine(
 
     private fun executeWithLiveProcess(mode: JuliaReplMode, code: String, startMs: Long): JuliaExecutionResult {
         return try {
-            val formattedCode = when (mode) {
-                JuliaReplMode.PKG -> "using Pkg; Pkg.$code"
-                JuliaReplMode.SHELL -> "run(`$code`)"
-                JuliaReplMode.HELP -> "@doc $code"
-                JuliaReplMode.JULIA -> code
+            val commandArgs: List<String> = when (mode) {
+                JuliaReplMode.PKG -> {
+                    val tokens = code.trim().split(Regex("""\s+""")).filter { it.isNotBlank() }
+                    val op = tokens.firstOrNull()?.lowercase() ?: "status"
+                    val pkgs = tokens.drop(1)
+                    val script = when (op) {
+                        "add", "install" -> "using Pkg; isempty(ARGS) ? error(\"Package name required\") : Pkg.add(ARGS)"
+                        "rm", "remove" -> "using Pkg; isempty(ARGS) ? error(\"Package name required\") : Pkg.rm(ARGS)"
+                        "up", "update" -> "using Pkg; isempty(ARGS) ? Pkg.update() : Pkg.update(ARGS)"
+                        "status", "st" -> "using Pkg; Pkg.status()"
+                        "build" -> "using Pkg; isempty(ARGS) ? Pkg.build() : Pkg.build(ARGS)"
+                        else -> "using Pkg; error(\"Unsupported Pkg command: \" * get(ARGS, 1, \"\"))"
+                    }
+                    if (op in setOf("add", "install", "rm", "remove", "up", "update", "build")) {
+                        listOf(installationInfo.executablePath, "-e", script, "--") + pkgs
+                    } else if (op in setOf("status", "st")) {
+                        listOf(installationInfo.executablePath, "-e", script)
+                    } else {
+                        listOf(installationInfo.executablePath, "-e", script, "--", op)
+                    }
+                }
+                JuliaReplMode.SHELL -> {
+                    val tokens = tokenizeCommand(code)
+                    if (tokens.isEmpty()) {
+                        return JuliaExecutionResult(code, "Empty shell command", isError = true, System.currentTimeMillis() - startMs, mode)
+                    }
+                    val script = "run(Cmd(ARGS))"
+                    listOf(installationInfo.executablePath, "-e", script, "--") + tokens
+                }
+                JuliaReplMode.HELP -> {
+                    val symbol = code.trim()
+                    if (!Regex("^[A-Za-z_][A-Za-z0-9_!.]*$").matches(symbol)) {
+                        return JuliaExecutionResult(code, "Invalid Julia symbol for help lookup: $symbol", isError = true, System.currentTimeMillis() - startMs, mode)
+                    }
+                    listOf(
+                        installationInfo.executablePath,
+                        "-e",
+                        "println(Base.Docs.doc(Base.eval(Main, Meta.parse(ARGS[1]))))",
+                        "--",
+                        symbol
+                    )
+                }
+                JuliaReplMode.JULIA -> listOf(installationInfo.executablePath, "-e", code)
             }
 
-            val process = ProcessBuilder(installationInfo.executablePath, "-e", formattedCode)
+            val process = ProcessBuilder(commandArgs)
                 .redirectErrorStream(true)
                 .start()
 
-            val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
+            var output = ""
+            val readerThread = Thread {
+                runCatching { output = process.inputStream.bufferedReader().use { it.readText() }.trim() }
+            }.apply { isDaemon = true; start() }
             val finished = process.waitFor(10, TimeUnit.SECONDS)
             val elapsed = System.currentTimeMillis() - startMs
 
             if (!finished) {
                 process.destroyForcibly()
+                readerThread.join(500)
                 JuliaExecutionResult(code, "Execution timed out after 10 seconds", isError = true, elapsed, mode)
             } else {
+                readerThread.join(1000)
                 val isErr = process.exitValue() != 0
                 JuliaExecutionResult(code, output, isError = isErr, elapsed, mode)
             }
@@ -106,6 +149,25 @@ class JuliaReplEngine(
             val elapsed = System.currentTimeMillis() - startMs
             JuliaExecutionResult(code, "Error invoking Julia: ${e.message}", isError = true, elapsed, mode)
         }
+    }
+
+    private fun tokenizeCommand(input: String): List<String> {
+        val tokens = mutableListOf<String>()
+        val cur = StringBuilder()
+        var quote: Char? = null
+        var escaped = false
+        for (ch in input) {
+            when {
+                escaped -> { cur.append(ch); escaped = false }
+                ch == '\\' && quote != '\'' -> escaped = true
+                quote != null -> if (ch == quote) quote = null else cur.append(ch)
+                ch == '"' || ch == '\'' -> quote = ch
+                ch.isWhitespace() -> if (cur.isNotEmpty()) { tokens.add(cur.toString()); cur.clear() }
+                else -> cur.append(ch)
+            }
+        }
+        if (cur.isNotEmpty()) tokens.add(cur.toString())
+        return tokens
     }
 
     private fun executeWithSimulatedEngine(mode: JuliaReplMode, code: String, startMs: Long): JuliaExecutionResult {

@@ -165,24 +165,102 @@ class RemoteJupyterGatewayClientTest {
     }
 
     @Test
-    fun `test RemoteKernelSession lifecycle`() = runBlocking {
-        val config = RemoteGatewayConfig(
-            baseUrl = "http://127.0.0.1:$serverPort"
-        )
-        val client = RemoteJupyterGatewayClient(config)
-        val spec = JupyterKernelSpec("python3", "Python 3", "python", emptyList())
-        val session = RemoteKernelSession(client, spec)
+    fun `test RemoteKernelSession executes over real WebSocket Wire Protocol v5`() = runBlocking {
+        java.net.ServerSocket(0).use { wsServer ->
+            val wsPort = wsServer.localPort
+            val acceptThread = Thread {
+                runCatching {
+                    while (!wsServer.isClosed) {
+                        val sock = wsServer.accept()
+                        Thread {
+                            sock.use { s ->
+                                val input = s.getInputStream()
+                                val out = s.getOutputStream()
+                                val reader = java.io.BufferedReader(java.io.InputStreamReader(input, Charsets.ISO_8859_1))
+                                val requestLine = reader.readLine() ?: return@use
+                                val headers = mutableMapOf<String, String>()
+                                while (true) {
+                                    val h = reader.readLine() ?: break
+                                    if (h.isBlank()) break
+                                    val idx = h.indexOf(':')
+                                    if (idx > 0) headers[h.substring(0, idx).trim().lowercase()] = h.substring(idx + 1).trim()
+                                }
+                                if (requestLine.startsWith("POST /api/kernels")) {
+                                    val body = """{"id": "k-99999", "name": "python3", "execution_state": "starting", "connections": 1}"""
+                                    val resp = "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                                    out.write(resp.toByteArray(Charsets.UTF_8))
+                                    out.flush()
+                                } else if (requestLine.startsWith("DELETE /api/kernels/")) {
+                                    out.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
+                                    out.flush()
+                                } else if (requestLine.contains("/channels") && headers.containsKey("sec-websocket-key")) {
+                                    val wsKey = headers["sec-websocket-key"]!! + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                                    val sha1 = java.security.MessageDigest.getInstance("SHA-1").digest(wsKey.toByteArray(Charsets.US_ASCII))
+                                    val accept = java.util.Base64.getEncoder().encodeToString(sha1)
+                                    val upgradeResp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+                                    out.write(upgradeResp.toByteArray(Charsets.US_ASCII))
+                                    out.flush()
 
-        assertEquals(KernelStatus.DISCONNECTED, session.status.value)
-        val started = session.start()
-        assertTrue(started)
-        assertEquals(KernelStatus.IDLE, session.status.value)
+                                    // Read one masked WebSocket frame from client
+                                    val b0 = input.read()
+                                    val b1 = input.read()
+                                    if (b0 < 0 || b1 < 0) return@use
+                                    val masked = (b1 and 0x80) != 0
+                                    var len = b1 and 0x7F
+                                    if (len == 126) len = ((input.read() and 0xFF) shl 8) or (input.read() and 0xFF)
+                                    val mask = if (masked) ByteArray(4).also { input.readNBytes(it, 0, 4) } else ByteArray(4)
+                                    val payload = input.readNBytes(len)
+                                    if (masked) {
+                                        for (i in payload.indices) payload[i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
+                                    }
+                                    val reqObj = com.google.gson.JsonParser.parseString(String(payload, Charsets.UTF_8)).asJsonObject
+                                    val reqId = reqObj.getAsJsonObject("header").get("msg_id").asString
+                                    val code = reqObj.getAsJsonObject("content").get("code").asString
 
-        val execResult = session.execute("print('Hello from remote!')")
-        assertTrue(execResult.isSuccess)
-        assertTrue(execResult.outputs.isNotEmpty())
+                                    fun sendWsText(json: String) {
+                                        val raw = json.toByteArray(Charsets.UTF_8)
+                                        out.write(0x81)
+                                        if (raw.size <= 125) {
+                                            out.write(raw.size)
+                                        } else {
+                                            out.write(126)
+                                            out.write((raw.size ushr 8) and 0xFF)
+                                            out.write(raw.size and 0xFF)
+                                        }
+                                        out.write(raw)
+                                        out.flush()
+                                    }
 
-        session.shutdown()
-        assertEquals(KernelStatus.DISCONNECTED, session.status.value)
+                                    sendWsText("""{"header":{"msg_type":"stream"},"parent_header":{"msg_id":"$reqId"},"content":{"name":"stdout","text":"Hello from remote! [$code]"}}""")
+                                    sendWsText("""{"header":{"msg_type":"status"},"parent_header":{"msg_id":"$reqId"},"content":{"execution_state":"idle"}}""")
+                                    // Keep socket open until client closes after receiving idle frame
+                                    s.soTimeout = 1000
+                                    runCatching { while (input.read() != -1) {} }
+                                }
+                            }
+                        }.apply { isDaemon = true; start() }
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            val config = RemoteGatewayConfig(baseUrl = "http://127.0.0.1:$wsPort")
+            val client = RemoteJupyterGatewayClient(config)
+            val spec = JupyterKernelSpec("python3", "Python 3", "python", emptyList())
+            val session = RemoteKernelSession(client, spec)
+
+            assertEquals(KernelStatus.DISCONNECTED, session.status.value)
+            val started = session.start()
+            assertTrue(started)
+            assertEquals(KernelStatus.IDLE, session.status.value)
+
+            val execResult = session.execute("print('Hello from remote!')")
+            assertTrue(execResult.isSuccess) { "Expected WebSocket execution success, got: ${execResult.outputs}" }
+            val streamOut = execResult.outputs.filterIsInstance<org.jormungandr.jupyter.model.CellOutput.StreamOutput>().firstOrNull()
+            assertNotNull(streamOut)
+            assertTrue(streamOut!!.text.contains("Hello from remote!"))
+
+            session.shutdown()
+            assertEquals(KernelStatus.DISCONNECTED, session.status.value)
+        }
     }
 }

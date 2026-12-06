@@ -207,7 +207,7 @@ tasks {
                 // 2. Move dataframe-viewer plugin
                 val dfDir = File(pluginsDir, "dataframe-viewer")
                 val dfLib = File(dfDir, "lib").apply { mkdirs() }
-                listOf("dataframe-viewer").forEach { prefix ->
+                listOf("dataframe-viewer", "duckdb_jdbc").forEach { prefix ->
                     platformLib.listFiles()?.filter { it.name.startsWith(prefix) }?.forEach { f ->
                         f.copyTo(File(dfLib, f.name), overwrite = true)
                         f.delete()
@@ -222,7 +222,7 @@ tasks {
                 // 3. Move database-suite plugin
                 val dbDir = File(pluginsDir, "database-suite")
                 val dbLib = File(dbDir, "lib").apply { mkdirs() }
-                listOf("database-suite", "sqlite-jdbc").forEach { prefix ->
+                listOf("database-suite", "sqlite-jdbc", "mongodb-driver", "bson", "kafka-clients", "lz4-java", "snappy-java", "zstd-jni").forEach { prefix ->
                     platformLib.listFiles()?.filter { it.name.startsWith(prefix) }?.forEach { f ->
                         f.copyTo(File(dbLib, f.name), overwrite = true)
                         f.delete()

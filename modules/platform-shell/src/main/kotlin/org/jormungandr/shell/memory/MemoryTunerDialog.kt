@@ -112,18 +112,33 @@ class MemoryTunerDialog(private val project: Project?) : DialogWrapper(project, 
     }
 
     private fun applyVmoptionsTuning(newXmx: String) {
+        val homePath = System.getProperty("idea.home.path", ".")
         val vmOptionsFiles = listOf(
-            File(System.getProperty("idea.home.path", "."), "bin/idea64.exe.vmoptions"),
-            File(System.getProperty("idea.home.path", "."), "bin/idea.vmoptions")
+            File(homePath, "bin/jormungandr64.exe.vmoptions"),
+            File(homePath, "bin/jormungandr.exe.vmoptions"),
+            File(homePath, "bin/idea64.exe.vmoptions"),
+            File(homePath, "bin/idea.vmoptions")
         )
 
+        var updatedCount = 0
         for (file in vmOptionsFiles) {
             if (file.exists() && file.canWrite()) {
-                val lines = file.readLines().map { line ->
-                    if (line.startsWith("-Xmx")) newXmx else line
-                }
-                file.writeText(lines.joinToString(System.lineSeparator()))
+                var replaced = false
+                val mapped = file.readLines().map { line ->
+                    if (line.trim().startsWith("-Xmx")) {
+                        replaced = true
+                        newXmx
+                    } else line
+                }.let { if (replaced) it else it + newXmx }
+                file.writeText(mapped.joinToString(System.lineSeparator()) + System.lineSeparator())
+                updatedCount++
             }
         }
+        val msg = if (updatedCount > 0) {
+            "Updated JVM heap limit to $newXmx in $updatedCount .vmoptions file(s). Restart IDE to apply."
+        } else {
+            "No writable .vmoptions file found in $homePath/bin for heap limit $newXmx."
+        }
+        com.intellij.openapi.ui.Messages.showInfoMessage(msg, "Memory Allocation Tuner")
     }
 }

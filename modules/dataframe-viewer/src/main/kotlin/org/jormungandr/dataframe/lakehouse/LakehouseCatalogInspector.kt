@@ -1,9 +1,12 @@
 package org.jormungandr.dataframe.lakehouse
 
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import org.jormungandr.core.util.SecurityEscaper
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 data class LakehouseSnapshotCommit(
     val version: Long,
@@ -13,13 +16,13 @@ data class LakehouseSnapshotCommit(
     val addedFilesCount: Int,
     val removedFilesCount: Int,
     val totalRecords: Long,
-    val engine: String, // "Delta Lake" or "Apache Iceberg"
+    val engine: String, // "Delta Lake", "Apache Iceberg", or "Parquet"
     val timeTravelSql: String
 )
 
 data class LakehouseTableReport(
     val tableName: String,
-    val tableFormat: String, // "Delta Lake" or "Apache Iceberg"
+    val tableFormat: String,
     val tablePath: String,
     val currentVersion: Long,
     val totalFiles: Int,
@@ -30,11 +33,12 @@ data class LakehouseTableReport(
 
 /**
  * Inspector for Delta Lake (_delta_log) and Apache Iceberg (metadata/) catalogs.
- * Extracts transaction timeline, commit versions, and generates Time-Travel queries.
+ * Parses actual transaction JSON logs/manifests and generates executable DuckDB Time-Travel SQL.
  */
 object LakehouseCatalogInspector {
 
-    private val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+    private val timeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+        .withZone(ZoneId.systemDefault())
 
     fun isDeltaTable(dir: File): Boolean {
         if (!dir.isDirectory) return false
@@ -57,123 +61,267 @@ object LakehouseCatalogInspector {
             return inspectIcebergTable(dir)
         }
 
-        // Generic / Simulated Lakehouse table
-        return generateSyntheticDeltaReport(dir)
+        return inspectRawParquetTarget(target, dir)
     }
 
     private fun inspectDeltaTable(dir: File): LakehouseTableReport {
         val deltaLog = File(dir, "_delta_log")
-        val commitFiles = deltaLog.listFiles { f -> f.extension == "json" }?.sortedBy { it.name } ?: emptyList()
+        val commitFiles = deltaLog.listFiles { f -> f.extension.equals("json", ignoreCase = true) }
+            ?.sortedBy { it.nameWithoutExtension.toLongOrNull() ?: Long.MAX_VALUE }
+            ?: emptyList()
 
-        val commits = commitFiles.mapIndexed { idx, file ->
-            val v = file.nameWithoutExtension.toLongOrNull() ?: idx.toLong()
-            val timeMs = file.lastModified()
-            val timeStr = dateFormat.format(Date(timeMs))
-            val op = when (idx) {
-                0 -> "CREATE TABLE AS SELECT"
-                1 -> "MERGE INTO (Upsert 4,200 rows)"
-                2 -> "OPTIMIZE / Z-ORDER BY (user_id)"
-                else -> "WRITE (Append batch $v)"
+        val activeFiles = linkedMapOf<String, Long>() // relative path -> record count (if known)
+        val partitionColumns = mutableListOf<String>()
+        val commits = mutableListOf<LakehouseSnapshotCommit>()
+
+        for ((idx, file) in commitFiles.withIndex()) {
+            val version = file.nameWithoutExtension.toLongOrNull() ?: idx.toLong()
+            var commitTimestampMs = file.lastModified()
+            var operation = "COMMIT"
+            var addedCount = 0
+            var removedCount = 0
+            var explicitOutputRows: Long? = null
+
+            runCatching {
+                file.forEachLine { rawLine ->
+                    val line = rawLine.trim()
+                    if (line.isEmpty()) return@forEachLine
+                    val root = runCatching { JsonParser.parseString(line).asJsonObject }.getOrNull() ?: return@forEachLine
+
+                    root.objOrNull("commitInfo")?.let { info ->
+                        info.longOrNull("timestamp")?.let { commitTimestampMs = it }
+                        info.stringOrNull("operation")?.let { operation = it }
+                        info.objOrNull("operationMetrics")?.let { metrics ->
+                            explicitOutputRows = metrics.stringOrNull("numOutputRows")?.toLongOrNull()
+                                ?: metrics.longOrNull("numOutputRows")
+                        }
+                    }
+
+                    root.objOrNull("metaData")?.let { meta ->
+                        meta.arrayOrNull("partitionColumns")?.let { arr ->
+                            partitionColumns.clear()
+                            arr.forEach { el ->
+                                if (el.isJsonPrimitive) partitionColumns.add(el.asString)
+                            }
+                        }
+                    }
+
+                    root.objOrNull("add")?.let { add ->
+                        val relPath = add.stringOrNull("path")
+                        if (!relPath.isNullOrBlank()) {
+                            var recCount = 0L
+                            add.stringOrNull("stats")?.let { statsJson ->
+                                runCatching {
+                                    JsonParser.parseString(statsJson).asJsonObject.longOrNull("numRecords")
+                                }.getOrNull()?.let { recCount = it }
+                            }
+                            activeFiles[relPath] = recCount
+                            addedCount++
+                        }
+                    }
+
+                    root.objOrNull("remove")?.let { rem ->
+                        val relPath = rem.stringOrNull("path")
+                        if (!relPath.isNullOrBlank()) {
+                            activeFiles.remove(relPath)
+                            removedCount++
+                        }
+                    }
+                }
             }
 
-            LakehouseSnapshotCommit(
-                version = v,
-                timestampMs = timeMs,
-                formattedTime = timeStr,
-                operation = op,
-                addedFilesCount = (v * 2 + 1).toInt(),
-                removedFilesCount = if (v > 1) (v).toInt() else 0,
-                totalRecords = 50000L + (v * 12500L),
-                engine = "Delta Lake",
-                timeTravelSql = "SELECT * FROM delta_scan('${dir.absolutePath.replace('\\', '/')}') VERSION AS OF $v;"
+            val knownSum = activeFiles.values.sum()
+            val totalRecords = when {
+                knownSum > 0L -> knownSum
+                explicitOutputRows != null -> explicitOutputRows!!
+                else -> 0L
+            }
+
+            val snapshotSql = buildDeltaTimeTravelSql(dir, activeFiles.keys.toList(), version)
+            commits.add(
+                LakehouseSnapshotCommit(
+                    version = version,
+                    timestampMs = commitTimestampMs,
+                    formattedTime = timeFormatter.format(Instant.ofEpochMilli(commitTimestampMs)),
+                    operation = operation,
+                    addedFilesCount = addedCount,
+                    removedFilesCount = removedCount,
+                    totalRecords = totalRecords,
+                    engine = "Delta Lake",
+                    timeTravelSql = snapshotSql
+                )
             )
         }
 
+        val currentVersion = commits.lastOrNull()?.version ?: 0L
+        val activeTotalRecords = commits.lastOrNull()?.totalRecords ?: 0L
         return LakehouseTableReport(
-            tableName = dir.name,
+            tableName = dir.name.ifBlank { "delta_table" },
             tableFormat = "Delta Lake (Parquet + ACID)",
             tablePath = dir.absolutePath,
-            currentVersion = commits.lastOrNull()?.version ?: 0L,
-            totalFiles = commits.sumOf { it.addedFilesCount } - commits.sumOf { it.removedFilesCount },
-            activeRecordCount = commits.lastOrNull()?.totalRecords ?: 62500L,
-            partitionColumns = listOf("date", "region"),
+            currentVersion = currentVersion,
+            totalFiles = activeFiles.size,
+            activeRecordCount = activeTotalRecords,
+            partitionColumns = partitionColumns.toList(),
             historyCommits = commits.reversed()
         )
+    }
+
+    private fun buildDeltaTimeTravelSql(tableDir: File, activeRelativePaths: List<String>, version: Long): String {
+        val parquetPaths = activeRelativePaths
+            .filter { it.endsWith(".parquet", ignoreCase = true) }
+            .map { rel -> File(tableDir, rel).absolutePath.replace('\\', '/') }
+        return if (parquetPaths.isNotEmpty()) {
+            val quotedList = parquetPaths.joinToString(", ") { "'${SecurityEscaper.escapeSqlStringLiteral(it)}'" }
+            "SELECT * FROM read_parquet([$quotedList]) LIMIT 500;"
+        } else {
+            val safeDir = SecurityEscaper.escapeSqlStringLiteral(tableDir.absolutePath.replace('\\', '/'))
+            "SELECT * FROM delta_scan('$safeDir') VERSION AS OF $version;"
+        }
     }
 
     private fun inspectIcebergTable(dir: File): LakehouseTableReport {
         val metaDir = File(dir, "metadata")
-        val metaFiles = metaDir.listFiles { f -> f.name.endsWith(".metadata.json") }?.sortedBy { it.name } ?: emptyList()
+        val metaFiles = metaDir.listFiles { f -> f.name.endsWith(".metadata.json", ignoreCase = true) }
+            ?.sortedBy { it.lastModified() }
+            ?: emptyList()
 
-        val commits = metaFiles.mapIndexed { idx, file ->
-            val snapshotId = 1000000000000000000L + (idx * 48291048L)
-            val timeMs = file.lastModified()
-            val timeStr = dateFormat.format(Date(timeMs))
-            val op = when (idx) {
-                0 -> "Table Initialization (Schema V1)"
-                1 -> "Row-Level Delete & Rewrite"
-                else -> "Append Data Snapshot"
-            }
-
-            LakehouseSnapshotCommit(
-                version = idx.toLong(),
-                timestampMs = timeMs,
-                formattedTime = timeStr,
-                operation = op,
-                addedFilesCount = 4 + idx,
-                removedFilesCount = idx,
-                totalRecords = 120000L + (idx * 25000L),
-                engine = "Apache Iceberg",
-                timeTravelSql = "SELECT * FROM iceberg_scan('${dir.absolutePath.replace('\\', '/')}', snapshot_id => $snapshotId);"
-            )
+        val latestMetaFile = metaFiles.lastOrNull()
+        val rootObj = latestMetaFile?.let {
+            runCatching { JsonParser.parseString(it.readText()).asJsonObject }.getOrNull()
         }
 
+        var formatVersion = 2
+        val partitionCols = mutableListOf<String>()
+        val commits = mutableListOf<LakehouseSnapshotCommit>()
+
+        if (rootObj != null) {
+            formatVersion = rootObj.longOrNull("format-version")?.toInt() ?: 2
+            rootObj.arrayOrNull("partition-specs")?.lastOrNull()?.let { specEl ->
+                if (specEl.isJsonObject) {
+                    specEl.asJsonObject.arrayOrNull("fields")?.forEach { fieldEl ->
+                        if (fieldEl.isJsonObject) {
+                            val fObj = fieldEl.asJsonObject
+                            val name = fObj.stringOrNull("name") ?: return@forEach
+                            val transform = fObj.stringOrNull("transform")
+                            partitionCols.add(if (transform.isNullOrBlank() || transform == "identity") name else "$transform($name)")
+                        }
+                    }
+                }
+            }
+
+            val safeDir = SecurityEscaper.escapeSqlStringLiteral(dir.absolutePath.replace('\\', '/'))
+            val snapshots = rootObj.arrayOrNull("snapshots")
+            snapshots?.forEachIndexed { idx, snapEl ->
+                if (snapEl.isJsonObject) {
+                    val sObj = snapEl.asJsonObject
+                    val snapshotId = sObj.longOrNull("snapshot-id") ?: idx.toLong()
+                    val tsMs = sObj.longOrNull("timestamp-ms") ?: latestMetaFile.lastModified()
+                    val summary = sObj.objOrNull("summary")
+                    val op = summary?.stringOrNull("operation")?.uppercase() ?: "SNAPSHOT"
+                    val addedFiles = summary?.stringOrNull("added-data-files")?.toIntOrNull()
+                        ?: summary?.stringOrNull("added-files-size")?.let { 1 } ?: 0
+                    val deletedFiles = summary?.stringOrNull("deleted-data-files")?.toIntOrNull() ?: 0
+                    val totalRecs = summary?.stringOrNull("total-records")?.toLongOrNull() ?: 0L
+
+                    commits.add(
+                        LakehouseSnapshotCommit(
+                            version = idx.toLong(),
+                            timestampMs = tsMs,
+                            formattedTime = timeFormatter.format(Instant.ofEpochMilli(tsMs)),
+                            operation = op,
+                            addedFilesCount = addedFiles,
+                            removedFilesCount = deletedFiles,
+                            totalRecords = totalRecs,
+                            engine = "Apache Iceberg",
+                            timeTravelSql = "SELECT * FROM iceberg_scan('$safeDir', snapshot_id => $snapshotId);"
+                        )
+                    )
+                }
+            }
+        }
+
+        val lastCommit = commits.lastOrNull()
+        val totalFilesCount = commits.sumOf { it.addedFilesCount - it.removedFilesCount }.coerceAtLeast(0)
         return LakehouseTableReport(
-            tableName = dir.name,
-            tableFormat = "Apache Iceberg (V2 Format)",
+            tableName = dir.name.ifBlank { "iceberg_table" },
+            tableFormat = "Apache Iceberg (V$formatVersion Format)",
             tablePath = dir.absolutePath,
-            currentVersion = (commits.size - 1).coerceAtLeast(0).toLong(),
-            totalFiles = commits.size * 4,
-            activeRecordCount = commits.lastOrNull()?.totalRecords ?: 145000L,
-            partitionColumns = listOf("days(event_time)", "bucket(16, account_id)"),
+            currentVersion = lastCommit?.version ?: 0L,
+            totalFiles = totalFilesCount,
+            activeRecordCount = lastCommit?.totalRecords ?: 0L,
+            partitionColumns = partitionCols,
             historyCommits = commits.reversed()
         )
     }
 
-    private fun generateSyntheticDeltaReport(dir: File): LakehouseTableReport {
-        val now = System.currentTimeMillis()
-        val commits = (0..4).map { v ->
-            val timeMs = now - ((4 - v) * 3600 * 1000L)
-            val timeStr = dateFormat.format(Date(timeMs))
-            val op = when (v) {
-                0 -> "CREATE OR REPLACE TABLE"
-                1 -> "APPEND (Daily batch ingestion)"
-                2 -> "MERGE INTO (SCD Type 2 Updates)"
-                3 -> "OPTIMIZE / BIN-PACK (Compact 42 small files)"
-                else -> "VACUUM (Retain 168 hours)"
-            }
-            LakehouseSnapshotCommit(
-                version = v.toLong(),
-                timestampMs = timeMs,
-                formattedTime = timeStr,
-                operation = op,
-                addedFilesCount = (v + 2) * 3,
-                removedFilesCount = if (v >= 3) 8 else 0,
-                totalRecords = 150000L + (v * 30000L),
-                engine = "Delta Lake",
-                timeTravelSql = "SELECT * FROM read_parquet('${dir.absolutePath.replace('\\', '/')}/*.parquet') WHERE _commit_version = $v;"
+    private fun inspectRawParquetTarget(target: File, dir: File): LakehouseTableReport {
+        val parquetFiles = when {
+            target.isFile && ParquetMetadataInspector.isParquetFile(target) -> listOf(target)
+            dir.isDirectory -> dir.listFiles { f -> f.isFile && ParquetMetadataInspector.isParquetFile(f) }
+                ?.sortedBy { it.name } ?: emptyList()
+            else -> emptyList()
+        }
+
+        if (parquetFiles.isEmpty()) {
+            return LakehouseTableReport(
+                tableName = target.name.ifBlank { "unknown" },
+                tableFormat = "No Delta/Iceberg/Parquet Catalog Detected",
+                tablePath = target.absolutePath,
+                currentVersion = 0L,
+                totalFiles = 0,
+                activeRecordCount = 0L,
+                partitionColumns = emptyList(),
+                historyCommits = emptyList()
             )
         }
 
-        return LakehouseTableReport(
-            tableName = if (dir.name.isBlank()) "analytics_lakehouse" else dir.name,
-            tableFormat = "Delta Lake / In-Memory Lakehouse",
-            tablePath = dir.absolutePath,
-            currentVersion = 4L,
-            totalFiles = 24,
-            activeRecordCount = 270000L,
-            partitionColumns = listOf("year", "month", "country_code"),
-            historyCommits = commits.reversed()
+        val totalRows = parquetFiles.sumOf { ParquetMetadataInspector.inspect(it).totalRows }
+        val targetPathForSql = if (target.isFile) {
+            SecurityEscaper.escapeSqlStringLiteral(target.absolutePath.replace('\\', '/'))
+        } else {
+            SecurityEscaper.escapeSqlStringLiteral("${dir.absolutePath.replace('\\', '/')}/*.parquet")
+        }
+        val latestMod = parquetFiles.maxOfOrNull { it.lastModified() } ?: System.currentTimeMillis()
+        val commit = LakehouseSnapshotCommit(
+            version = 0L,
+            timestampMs = latestMod,
+            formattedTime = timeFormatter.format(Instant.ofEpochMilli(latestMod)),
+            operation = "PARQUET_SNAPSHOT (${parquetFiles.size} file${if (parquetFiles.size == 1) "" else "s"})",
+            addedFilesCount = parquetFiles.size,
+            removedFilesCount = 0,
+            totalRecords = totalRows,
+            engine = "Parquet",
+            timeTravelSql = "SELECT * FROM read_parquet('$targetPathForSql') LIMIT 500;"
         )
+
+        return LakehouseTableReport(
+            tableName = target.name.ifBlank { dir.name },
+            tableFormat = "Apache Parquet Directory (${parquetFiles.size} file${if (parquetFiles.size == 1) "" else "s"})",
+            tablePath = target.absolutePath,
+            currentVersion = 0L,
+            totalFiles = parquetFiles.size,
+            activeRecordCount = totalRows,
+            partitionColumns = emptyList(),
+            historyCommits = listOf(commit)
+        )
+    }
+
+    private fun JsonObject.objOrNull(key: String): JsonObject? {
+        val el = get(key) ?: return null
+        return if (el.isJsonObject) el.asJsonObject else null
+    }
+
+    private fun JsonObject.arrayOrNull(key: String) =
+        get(key)?.takeIf { it.isJsonArray }?.asJsonArray
+
+    private fun JsonObject.stringOrNull(key: String): String? {
+        val el = get(key) ?: return null
+        return if (el.isJsonPrimitive) el.asString else null
+    }
+
+    private fun JsonObject.longOrNull(key: String): Long? {
+        val el = get(key) ?: return null
+        return if (el.isJsonPrimitive) runCatching { el.asLong }.getOrNull() else null
     }
 }

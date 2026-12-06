@@ -1,39 +1,47 @@
 package org.jormungandr.dataframe.spatial
 
+import com.google.gson.JsonParser
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.Messages
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
+import org.jormungandr.dataframe.io.CsvDataLoader
+import org.jormungandr.dataframe.model.DataFrame
+import org.jormungandr.dataframe.service.DataFrameService
 import java.awt.*
 import java.awt.datatransfer.StringSelection
 import javax.swing.*
 import javax.swing.border.CompoundBorder
 import javax.swing.border.EmptyBorder
 import javax.swing.border.LineBorder
+import javax.swing.filechooser.FileNameExtensionFilter
 
 /**
  * Flagship Spatial & GeoData Studio Panel for Jörmungandr.
- * Inspects geospatial vector layers (Points, Lines, Polygons), performs bounding-box
+ * Inspects geospatial vector layers (Points, Lines, Polygons), renders active DataFrames
+ * with lat/lon coordinates or imported GeoJSON/CSV files, performs bounding-box
  * spatial queries, computes centroids, and exports GeoPandas / GeoJSON code.
  */
-class GeoSpatialStudioPanel : JPanel(BorderLayout()) {
+class GeoSpatialStudioPanel @JvmOverloads constructor(
+    initialDataFrame: DataFrame? = null
+) : JPanel(BorderLayout()) {
 
     private val mapCanvas = GeoMapCanvas()
 
-    // Sample layers
-    private val layers = listOf(
+    private val layers = mutableListOf(
         createMegacitiesLayer(),
         createShippingRoutesLayer(),
         createEconomicZonesLayer()
     )
 
-    private val layerCombo = ComboBox(layers.map { it.name }.toTypedArray())
+    private val layerCombo = ComboBox<String>()
     private val featureCountLabel = JBLabel("Features: 0")
     private val activeLayerBadge = JBLabel("WGS84 EPSG:4326")
 
     // Property inspector
-    private val inspectorTitle = JBLabel("<b>Feature Details</b>")
+    private val inspectorTitle = JBLabel("<html><b>Feature Details</b></html>")
     private val inspectorText = JBTextArea(8, 22).apply {
         isEditable = false
         lineWrap = true
@@ -45,9 +53,36 @@ class GeoSpatialStudioPanel : JPanel(BorderLayout()) {
     private val bboxToggleBtn = JToggleButton("⬚ Draw BBox Filter")
 
     init {
+        refreshLayerCombo()
         setupUI()
         setupListeners()
-        selectLayer(layers.first())
+        val candidateDf = initialDataFrame ?: ApplicationManager.getApplication()
+            ?.getService(DataFrameService::class.java)
+            ?.activeDataFrame
+            ?.value
+        if (candidateDf != null && !candidateDf.isEmpty) {
+            setDataFrame(candidateDf)
+        } else {
+            selectLayer(layers.first())
+        }
+    }
+
+    fun setDataFrame(df: DataFrame) {
+        val dfLayer = buildLayerFromDataFrame(df) ?: return
+        layers.removeAll { it.id.startsWith("df_") }
+        layers.add(0, dfLayer)
+        refreshLayerCombo()
+        layerCombo.selectedItem = dfLayer.name
+        selectLayer(dfLayer)
+    }
+
+    private fun refreshLayerCombo() {
+        val current = layerCombo.selectedItem as? String
+        layerCombo.removeAllItems()
+        layers.forEach { layerCombo.addItem(it.name) }
+        if (current != null && layers.any { it.name == current }) {
+            layerCombo.selectedItem = current
+        }
     }
 
     private fun setupUI() {
@@ -58,12 +93,17 @@ class GeoSpatialStudioPanel : JPanel(BorderLayout()) {
         }
 
         val leftTools = JPanel(FlowLayout(FlowLayout.LEFT, 8, 0)).apply { isOpaque = false }
-        leftTools.add(JBLabel("<b>Layer:</b>"))
+        leftTools.add(JBLabel("<html><b>Layer:</b></html>"))
         leftTools.add(layerCombo)
         leftTools.add(createPill(featureCountLabel, Color(38, 139, 210)))
         leftTools.add(createPill(activeLayerBadge, Color(133, 153, 0)))
 
         val rightTools = JPanel(FlowLayout(FlowLayout.RIGHT, 6, 0)).apply { isOpaque = false }
+        val importBtn = JButton("📂 Import GeoJSON / CSV").apply {
+            isFocusPainted = false
+            toolTipText = "Load GeoJSON FeatureCollection or CSV with lat/lon columns"
+            addActionListener { importGeoFile() }
+        }
         val zoomInBtn = JButton("+").apply {
             isFocusPainted = false
             toolTipText = "Zoom In"
@@ -87,6 +127,7 @@ class GeoSpatialStudioPanel : JPanel(BorderLayout()) {
             addActionListener { exportGeoPandasCode() }
         }
 
+        rightTools.add(importBtn)
         rightTools.add(bboxToggleBtn)
         rightTools.add(zoomInBtn)
         rightTools.add(zoomOutBtn)
@@ -193,6 +234,7 @@ class GeoSpatialStudioPanel : JPanel(BorderLayout()) {
 
     private fun exportGeoPandasCode() {
         val l = mapCanvas.layer ?: return
+        val escPy = org.jormungandr.core.util.SecurityEscaper::escapePythonString
         val code = """
 # ==============================================================================
 # Jörmungandr Spatial & GeoData Studio - GeoPandas Pipeline
@@ -202,7 +244,7 @@ from shapely.geometry import Point, LineString, Polygon
 
 # 1. Reconstruct layer features
 data = {
-    "name": [${l.features.joinToString(", ") { "\"${it.name}\"" }}],
+    "name": [${l.features.joinToString(", ") { "\"${escPy(it.name)}\"" }}],
     "geometry": [
 ${l.features.joinToString(",\n") { feat ->
     when (feat.geometryType) {
@@ -300,5 +342,109 @@ print(gdf.head())
             )
         )
         return GeoLayer("economic_zones", "Special Economic Zones", feats, "Major regional economic bounding areas")
+    }
+
+    private fun importGeoFile() {
+        val chooser = JFileChooser().apply {
+            dialogTitle = "Import GeoJSON or Coordinate CSV"
+            fileFilter = FileNameExtensionFilter("Geospatial Files (*.geojson, *.json, *.csv)", "geojson", "json", "csv")
+        }
+        if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) return
+        val file = chooser.selectedFile ?: return
+
+        try {
+            val layer = if (file.extension.equals("csv", ignoreCase = true)) {
+                val df = file.inputStream().use { CsvDataLoader.loadFromStream(file.nameWithoutExtension, it) }
+                buildLayerFromDataFrame(df)
+                    ?: throw IllegalArgumentException("CSV file does not contain recognizable latitude/longitude columns.")
+            } else {
+                parseGeoJsonLayer(file.nameWithoutExtension, file.readText())
+            }
+            layers.add(0, layer)
+            refreshLayerCombo()
+            layerCombo.selectedItem = layer.name
+            selectLayer(layer)
+        } catch (e: Exception) {
+            Messages.showErrorDialog(this, "Failed to import spatial data: ${e.message}", "GeoSpatial Import Error")
+        }
+    }
+
+    private fun buildLayerFromDataFrame(df: DataFrame): GeoLayer? {
+        val latIdx = df.columns.indexOfFirst {
+            it.name.lowercase() in setOf("lat", "latitude", "lat_deg", "y") ||
+                it.name.lowercase().contains("latitude")
+        }
+        val lonIdx = df.columns.indexOfFirst {
+            it.name.lowercase() in setOf("lon", "lng", "long", "longitude", "lon_deg", "x") ||
+                it.name.lowercase().contains("longitude")
+        }
+        if (latIdx < 0 || lonIdx < 0) return null
+
+        val nameIdx = df.columns.indexOfFirst {
+            it.category == org.jormungandr.dataframe.model.DataTypeCategory.STRING &&
+                it.name.lowercase().let { n -> n.contains("name") || n.contains("city") || n.contains("label") || n.contains("title") }
+        }
+        val feats = mutableListOf<GeoFeature>()
+        df.rows.take(5000).forEachIndexed { rIdx, row ->
+            val lat = row.getOrNull(latIdx)?.toString()?.toDoubleOrNull() ?: return@forEachIndexed
+            val lon = row.getOrNull(lonIdx)?.toString()?.toDoubleOrNull() ?: return@forEachIndexed
+            if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return@forEachIndexed
+            val label = nameIdx.takeIf { it >= 0 }?.let { row.getOrNull(it)?.toString() }?.takeIf { it.isNotBlank() }
+                ?: "Row ${rIdx + 1}"
+            val props = linkedMapOf<String, String>()
+            df.columns.forEachIndexed { cIdx, col ->
+                if (cIdx != latIdx && cIdx != lonIdx && props.size < 8) {
+                    row.getOrNull(cIdx)?.toString()?.let { props[col.name] = it }
+                }
+            }
+            feats.add(GeoFeature("df_${rIdx}", label, SpatialGeometryType.POINT, listOf(GeoPoint(lat, lon)), props))
+        }
+        if (feats.isEmpty()) return null
+        return GeoLayer("df_${df.name}", "DataFrame: ${df.name}", feats, "Spatial points extracted from ${df.columns[latIdx].name} / ${df.columns[lonIdx].name}")
+    }
+
+    private fun parseGeoJsonLayer(name: String, rawJson: String): GeoLayer {
+        val root = JsonParser.parseString(rawJson).asJsonObject
+        val featuresArr = root.getAsJsonArray("features")
+            ?: throw IllegalArgumentException("GeoJSON must contain a 'features' array.")
+        val feats = mutableListOf<GeoFeature>()
+
+        featuresArr.forEachIndexed { idx, el ->
+            if (!el.isJsonObject) return@forEachIndexed
+            val fObj = el.asJsonObject
+            val geom = fObj.getAsJsonObject("geometry") ?: return@forEachIndexed
+            val geomTypeStr = geom.get("type")?.asString ?: return@forEachIndexed
+            val coordsEl = geom.get("coordinates") ?: return@forEachIndexed
+
+            val propsMap = linkedMapOf<String, String>()
+            fObj.getAsJsonObject("properties")?.entrySet()?.forEach { (k, v) ->
+                if (!v.isJsonNull) propsMap[k] = if (v.isJsonPrimitive) v.asString else v.toString()
+            }
+            val title = propsMap["name"] ?: propsMap["title"] ?: propsMap["id"] ?: "${geomTypeStr}_${idx + 1}"
+
+            when (geomTypeStr) {
+                "Point" -> {
+                    val arr = coordsEl.asJsonArray
+                    if (arr.size() >= 2) {
+                        val pt = GeoPoint(arr[1].asDouble, arr[0].asDouble)
+                        feats.add(GeoFeature("geo_$idx", title, SpatialGeometryType.POINT, listOf(pt), propsMap))
+                    }
+                }
+                "LineString" -> {
+                    val pts = coordsEl.asJsonArray.mapNotNull { c ->
+                        c.asJsonArray.takeIf { it.size() >= 2 }?.let { GeoPoint(it[1].asDouble, it[0].asDouble) }
+                    }
+                    if (pts.isNotEmpty()) feats.add(GeoFeature("geo_$idx", title, SpatialGeometryType.LINE_STRING, pts, propsMap))
+                }
+                "Polygon" -> {
+                    val outerRing = coordsEl.asJsonArray.firstOrNull()?.asJsonArray
+                    val pts = outerRing?.mapNotNull { c ->
+                        c.asJsonArray.takeIf { it.size() >= 2 }?.let { GeoPoint(it[1].asDouble, it[0].asDouble) }
+                    } ?: emptyList()
+                    if (pts.isNotEmpty()) feats.add(GeoFeature("geo_$idx", title, SpatialGeometryType.POLYGON, pts, propsMap))
+                }
+            }
+        }
+        return GeoLayer("geojson_$name", "GeoJSON: $name", feats, "Imported GeoJSON vector layer (${feats.size} geometries)")
     }
 }

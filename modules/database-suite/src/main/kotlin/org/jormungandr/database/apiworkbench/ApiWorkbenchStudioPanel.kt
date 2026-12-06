@@ -59,6 +59,12 @@ class ApiWorkbenchStudioPanel(
         font = Font("Consolas", Font.PLAIN, 12)
         text = "{\n  \"model\": \"churn_predictor\",\n  \"features\": [42, 105.2, true]\n}"
     }
+    private val headersModel = DefaultTableModel(arrayOf("Header Name", "Value"), 0).apply {
+        addRow(arrayOf("Content-Type", "application/json"))
+    }
+    private val headersTable = JBTable(headersModel)
+    private val grpcServiceField = JBTextField("inference.GRPCInferenceService", 18)
+    private val grpcMethodField = JBTextField("ModelInfer", 14)
 
     private val responseBodyArea = JBTextArea(12, 40).apply {
         isEditable = false
@@ -156,25 +162,77 @@ class ApiWorkbenchStudioPanel(
         val requestTabs = JBTabbedPane()
         requestTabs.addTab("Request Body", JBScrollPane(requestBodyArea))
 
+        // Headers Tab
+        val headersPanel = JPanel(BorderLayout(0, 4)).apply {
+            add(JBScrollPane(headersTable), BorderLayout.CENTER)
+            val hdrBar = JPanel(FlowLayout(FlowLayout.LEFT, 4, 2))
+            val addHdrBtn = JButton("+ Add Header").apply {
+                addActionListener { headersModel.addRow(arrayOf("Authorization", "Bearer ")) }
+            }
+            val delHdrBtn = JButton("Remove Selected").apply {
+                addActionListener {
+                    val row = headersTable.selectedRow
+                    if (row >= 0) headersModel.removeRow(row)
+                }
+            }
+            hdrBar.add(addHdrBtn)
+            hdrBar.add(delHdrBtn)
+            add(hdrBar, BorderLayout.SOUTH)
+        }
+        requestTabs.addTab("Headers", headersPanel)
+
+        // gRPC Tab
+        val grpcPanel = JPanel(FlowLayout(FlowLayout.LEFT, 8, 12)).apply {
+            add(JBLabel("gRPC Service:"))
+            add(grpcServiceField)
+            add(JBLabel("Method:"))
+            add(grpcMethodField)
+        }
+        requestTabs.addTab("gRPC Metadata", grpcPanel)
+
         // Mock Server Routes Tab
         val routesPanel = JPanel(BorderLayout(0, 4))
         routesPanel.add(JBScrollPane(mockRoutesTable), BorderLayout.CENTER)
         val addRouteBar = JPanel(FlowLayout(FlowLayout.LEFT, 4, 2))
+        val newMethodCombo = JComboBox(HttpMethod.values())
         val newPathField = JBTextField("/api/v1/custom", 12)
+        val newStatusField = JBTextField("200", 4)
+        val newRespField = JBTextField("{\"status\":\"custom-ok\"}", 18)
         val addRouteBtn = JButton("+ Add Route").apply {
             addActionListener {
                 val p = newPathField.text.trim()
+                val m = newMethodCombo.selectedItem as? HttpMethod ?: HttpMethod.GET
+                val code = newStatusField.text.trim().toIntOrNull()?.coerceIn(100, 599) ?: 200
+                val body = newRespField.text.trim().ifEmpty { "{\"status\":\"ok\"}" }
                 if (p.isNotEmpty()) {
                     ApiWorkbenchEngine.addMockRoute(
-                        MockRoute(p, p, HttpMethod.GET, 200, "application/json", "{\"status\":\"custom-ok\"}")
+                        MockRoute("$m:$p", p, m, code, "application/json", body)
                     )
                     refreshMockRoutesTable()
                 }
             }
         }
+        val removeRouteBtn = JButton("Remove Route").apply {
+            addActionListener {
+                val row = mockRoutesTable.selectedRow
+                if (row >= 0) {
+                    val p = mockRoutesModel.getValueAt(row, 0)?.toString() ?: return@addActionListener
+                    val mStr = mockRoutesModel.getValueAt(row, 1)?.toString()
+                    val m = mStr?.let { runCatching { HttpMethod.valueOf(it) }.getOrNull() }
+                    ApiWorkbenchEngine.removeMockRoute(p, m)
+                    refreshMockRoutesTable()
+                }
+            }
+        }
+        addRouteBar.add(newMethodCombo)
         addRouteBar.add(JBLabel("Path:"))
         addRouteBar.add(newPathField)
+        addRouteBar.add(JBLabel("Status:"))
+        addRouteBar.add(newStatusField)
+        addRouteBar.add(JBLabel("Body:"))
+        addRouteBar.add(newRespField)
         addRouteBar.add(addRouteBtn)
+        addRouteBar.add(removeRouteBtn)
         routesPanel.add(addRouteBar, BorderLayout.SOUTH)
 
         requestTabs.addTab("Mock Server Routes", routesPanel)
@@ -213,24 +271,35 @@ class ApiWorkbenchStudioPanel(
         statusBadge.text = "Sending..."
         statusBadge.foreground = Color.DARK_GRAY
 
+        val reqHeaders = linkedMapOf<String, String>()
+        for (r in 0 until headersModel.rowCount) {
+            val k = headersModel.getValueAt(r, 0)?.toString()?.trim().orEmpty()
+            val v = headersModel.getValueAt(r, 1)?.toString()?.trim().orEmpty()
+            if (k.isNotEmpty()) reqHeaders[k] = v
+        }
+
         val req = ApiRequest(
             name = "Interactive Request",
             protocol = proto,
             endpoint = url,
             method = method,
-            headers = mapOf("Content-Type" to "application/json"),
-            body = body
+            headers = reqHeaders.ifEmpty { mapOf("Content-Type" to "application/json") },
+            body = body,
+            grpcService = grpcServiceField.text.trim().ifBlank { null },
+            grpcMethod = grpcMethodField.text.trim().ifBlank { null }
         )
 
-        // Execute in background
-        SwingUtilities.invokeLater {
+        // Execute off EDT cleanly
+        com.intellij.openapi.application.ApplicationManager.getApplication().executeOnPooledThread {
             val res = ApiWorkbenchEngine.execute(req)
-            statusBadge.text = "${res.statusCode} ${res.statusText}"
-            statusBadge.foreground = if (res.isError) Color(211, 47, 47) else Color(46, 125, 50)
-            latencyBadge.text = "${res.latencyMs} ms"
-            sizeBadge.text = "${res.byteSize} B"
-            responseBodyArea.text = res.body
-            responseBodyArea.caretPosition = 0
+            SwingUtilities.invokeLater {
+                statusBadge.text = "${res.statusCode} ${res.statusText}"
+                statusBadge.foreground = if (res.isError) Color(211, 47, 47) else Color(46, 125, 50)
+                latencyBadge.text = "${res.latencyMs} ms"
+                sizeBadge.text = "${res.byteSize} B"
+                responseBodyArea.text = res.body
+                responseBodyArea.caretPosition = 0
+            }
         }
     }
 

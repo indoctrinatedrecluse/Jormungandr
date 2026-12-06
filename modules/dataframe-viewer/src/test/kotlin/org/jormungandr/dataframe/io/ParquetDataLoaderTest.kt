@@ -86,4 +86,37 @@ class ParquetDataLoaderTest {
         assertTrue(sqlInsert.contains("INSERT INTO app_users"))
         assertTrue(sqlInsert.contains("'Alice'"))
     }
+
+    @Test
+    fun `test ParquetMetadataInspector and LakehouseCatalogInspector on real files`(@org.junit.jupiter.api.io.TempDir tempDir: java.nio.file.Path) {
+        val bytes = DataFrameExporter.toParquetBytes(sampleDf)
+        val pqFile = tempDir.resolve("users.parquet").toFile()
+        pqFile.writeBytes(bytes)
+
+        val report = org.jormungandr.dataframe.lakehouse.ParquetMetadataInspector.inspect(pqFile)
+        assertEquals(3L, report.totalRows)
+        assertEquals(4, report.schemaColumns.size)
+        assertTrue(report.schemaColumns.any { it.name == "score" })
+        assertTrue(report.rowGroupCount >= 1)
+
+        // Delta Lake _delta_log inspection
+        val deltaDir = tempDir.resolve("delta_tbl").toFile().apply { mkdirs() }
+        val deltaLog = java.io.File(deltaDir, "_delta_log").apply { mkdirs() }
+        val commit0 = java.io.File(deltaLog, "00000000000000000000.json")
+        commit0.writeText(
+            """
+            {"commitInfo":{"timestamp":1728500000000,"operation":"WRITE","operationMetrics":{"numOutputRows":"3"}}}
+            {"metaData":{"partitionColumns":["region"]}}
+            {"add":{"path":"users.parquet","stats":"{\"numRecords\":3}"}}
+            """.trimIndent()
+        )
+        pqFile.copyTo(java.io.File(deltaDir, "users.parquet"), overwrite = true)
+
+        val lakehouseReport = org.jormungandr.dataframe.lakehouse.LakehouseCatalogInspector.inspect(deltaDir)
+        assertEquals(1, lakehouseReport.totalFiles)
+        assertEquals(3L, lakehouseReport.activeRecordCount)
+        assertEquals(listOf("region"), lakehouseReport.partitionColumns)
+        assertEquals(1, lakehouseReport.historyCommits.size)
+        assertEquals("WRITE", lakehouseReport.historyCommits[0].operation)
+    }
 }

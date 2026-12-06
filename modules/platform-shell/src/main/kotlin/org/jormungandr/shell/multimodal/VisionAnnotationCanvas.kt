@@ -33,6 +33,12 @@ class VisionAnnotationCanvas : JComponent() {
             repaint()
         }
 
+    var backgroundImage: java.awt.image.BufferedImage? = null
+        set(value) {
+            field = value
+            repaint()
+        }
+
     init {
         background = Color(24, 24, 28) // Deep dark canvas
         ToolTipManager.sharedInstance().registerComponent(this)
@@ -50,7 +56,7 @@ class VisionAnnotationCanvas : JComponent() {
                 if (box != hoveredBox) {
                     hoveredBox = box
                     toolTipText = if (box != null) {
-                        "<b>${box.label}</b> (Conf: ${String.format("%.1f%%", box.confidence * 100)})"
+                        "<html><b>${org.jormungandr.core.util.SecurityEscaper.escapeHtml(box.label)}</b> (Conf: ${String.format("%.1f%%", box.confidence * 100)})</html>"
                     } else null
                     repaint()
                 }
@@ -70,8 +76,13 @@ class VisionAnnotationCanvas : JComponent() {
         val w = width
         val h = height
 
-        // 1. Synthetic Vision Frame Background (Simulated camera sensor / aerial view)
-        drawSimulatedScene(g2, w, h)
+        // 1. Render real imported image if loaded, otherwise fallback schematic backdrop
+        val img = backgroundImage
+        if (img != null) {
+            g2.drawImage(img, 0, 0, w, h, null)
+        } else {
+            drawSimulatedScene(g2, w, h)
+        }
 
         // 2. Draw Bounding Boxes
         for (box in boundingBoxes) {

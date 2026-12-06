@@ -8,7 +8,10 @@ import math
 from PIL import Image, ImageDraw
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-MASTER_ICON = r"C:\Users\RECLUSE\.gemini\antigravity\brain\f4139299-6dbb-4e5d-b98e-37ae60267df4\jormungandr_icon_1791110457743.jpg"
+MASTER_ICON = os.environ.get(
+    "JORMUNGANDR_MASTER_ICON",
+    os.path.join(PROJECT_ROOT, "modules", "platform-shell", "src", "main", "resources", "icons", "jormungandr_master.png"),
+)
 
 RES_DIR = os.path.join(PROJECT_ROOT, "modules", "platform-shell", "src", "main", "resources", "icons")
 ASSETS_DIR = os.path.join(PROJECT_ROOT, "assets", "icons")

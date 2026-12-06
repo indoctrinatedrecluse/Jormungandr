@@ -101,7 +101,7 @@ class ArrowFlightStudioPanel(
         // 3. Center Activity Log
         val centerPanel = JPanel(BorderLayout()).apply {
             border = EmptyBorder(8, 8, 8, 8)
-            add(JBLabel("<b>Stream Diagnostic Log:</b>").apply { border = EmptyBorder(0, 0, 4, 0) }, BorderLayout.NORTH)
+            add(JBLabel("<html><b>Stream Diagnostic Log:</b></html>").apply { border = EmptyBorder(0, 0, 4, 0) }, BorderLayout.NORTH)
             add(JBScrollPane(logArea), BorderLayout.CENTER)
         }
         add(centerPanel, BorderLayout.CENTER)
@@ -151,10 +151,18 @@ class ArrowFlightStudioPanel(
             return
         }
 
+        val chooser = JFileChooser().apply {
+            dialogTitle = "Save Apache Arrow IPC Stream"
+            selectedFile = java.io.File("${activeDataFrame.name.ifBlank { "dataset" }.replace(Regex("[^A-Za-z0-9_.-]"), "_")}.arrow")
+        }
+        if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) return
+
+        val targetFile = chooser.selectedFile ?: return
         val bytes = ArrowIpcStreamReader.writeIpcStream(activeDataFrame)
+        targetFile.writeBytes(bytes)
         val sizeKb = bytes.size / 1024.0
-        logArea.append("[+] Serialized active DataFrame '${activeDataFrame.name}' to ${String.format("%.2f", sizeKb)} KB of Arrow IPC bytes.\n")
-        Messages.showInfoMessage("Successfully encoded ${activeDataFrame.rowCount} rows to Arrow IPC format (${String.format("%.2f", sizeKb)} KB).", "Arrow IPC Encoded")
+        logArea.append("[+] Saved active DataFrame '${activeDataFrame.name}' (${String.format(java.util.Locale.ROOT, "%.2f", sizeKb)} KB) to ${targetFile.absolutePath}\n")
+        Messages.showInfoMessage("Saved ${activeDataFrame.rowCount} rows to ${targetFile.name} (${String.format(java.util.Locale.ROOT, "%.2f", sizeKb)} KB).", "Arrow IPC Saved")
     }
 
     private fun createPill(label: JBLabel, color: Color): JPanel {

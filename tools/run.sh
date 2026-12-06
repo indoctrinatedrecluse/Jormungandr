@@ -95,6 +95,10 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --task)
+            if [[ $# -lt 2 ]]; then
+                fail "--task requires a Gradle task name argument."
+                exit 1
+            fi
             TASK="$2"
             shift 2
             ;;
@@ -178,6 +182,7 @@ if [[ $SKIP_CHECK -eq 0 ]]; then
 
         for pattern in "${CANDIDATES[@]}"; do
             for dir in $pattern; do
+                [[ -e "$dir" ]] || continue
                 if valid=$(check_jdk "$dir"); then
                     VALID_JDK_HOME="$valid"
                     break 2
@@ -354,7 +359,17 @@ init_sandbox_eula() {
         local other_xml="$cfg/options/other.xml"
         if [[ -f "$other_xml" ]]; then
             if ! grep -q "eua_accepted_version" "$other_xml"; then
-                sed -i 's/"keyToString": {/"keyToString": {\n    "eua_accepted_version": "2.0",\n    "privacy_policy_accepted_version": "2.0",\n    "previous_eua_accepted_version": "2.0",\n    "ask.about.tip.of.the.day": "false",\n    "show.tips.on.startup": "false",/' "$other_xml" 2>/dev/null || true
+                if command -v python3 >/dev/null 2>&1; then
+                    python3 -c '
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8")
+old = "\"keyToString\": {"
+new = "\"keyToString\": {\n    \"eua_accepted_version\": \"2.0\",\n    \"privacy_policy_accepted_version\": \"2.0\",\n    \"previous_eua_accepted_version\": \"2.0\",\n    \"ask.about.tip.of.the.day\": \"false\",\n    \"show.tips.on.startup\": \"false\","
+if old in txt:
+    p.write_text(txt.replace(old, new, 1), encoding="utf-8")
+' "$other_xml" 2>/dev/null || true
+                fi
             fi
         else
             cat << 'EOF' > "$other_xml"
@@ -445,6 +460,10 @@ if [[ $BUILD_ONLY -eq 0 && $RUN_TESTS -eq 0 && "$TASK" == *"runIde"* ]]; then
     info "NOTE: While the IDE is open, Gradle runs interactively (showing progress at ~95%). Gradle will finish once you close the IDE."
 fi
 
-info "Executing: ./gradlew ${TASKS[*]} ${EXTRA_ARGS[*]:-}"
-./gradlew "${TASKS[@]}" "${EXTRA_ARGS[@]:-}"
+info "Executing: ./gradlew ${TASKS[*]}${EXTRA_ARGS[*]:+ ${EXTRA_ARGS[*]}}"
+if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+    ./gradlew "${TASKS[@]}" "${EXTRA_ARGS[@]}"
+else
+    ./gradlew "${TASKS[@]}"
+fi
 

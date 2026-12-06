@@ -142,6 +142,11 @@ object NotebookMathRenderer {
         } else if (s.startsWith("\\(") && s.endsWith("\\)") && s.length >= 4) {
             s = s.substring(2, s.length - 2).trim()
         }
+        return renderLatexFragment(org.jormungandr.core.util.SecurityEscaper.escapeHtml(s))
+    }
+
+    private fun renderLatexFragment(escapedLatex: String): String {
+        var s = escapedLatex
 
         // Replace Fractions \frac{num}{den} with balanced brace support
         while (s.contains("\\frac")) {
@@ -154,8 +159,8 @@ object NotebookMathRenderer {
                     if (brace2Start != -1 && s.substring(arg1.second + 1, brace2Start).isBlank()) {
                         val arg2 = extractBalancedBlock(s, brace2Start)
                         if (arg2 != null) {
-                            val num = renderLatexToHtml(arg1.first)
-                            val den = renderLatexToHtml(arg2.first)
+                            val num = renderLatexFragment(arg1.first)
+                            val den = renderLatexFragment(arg2.first)
                             val replacement = "<table style=\"display:inline-table;vertical-align:middle;text-align:center;border-collapse:collapse;margin:0 4px;\">" +
                                 "<tr><td style=\"border-bottom:1px solid #334155;padding:0 4px;font-size:13px;\">$num</td></tr>" +
                                 "<tr><td style=\"padding:0 4px;font-size:13px;\">$den</td></tr>" +
@@ -176,7 +181,7 @@ object NotebookMathRenderer {
             if (braceStart != -1 && s.substring(idx + 5, braceStart).isBlank()) {
                 val arg = extractBalancedBlock(s, braceStart)
                 if (arg != null) {
-                    val expr = renderLatexToHtml(arg.first)
+                    val expr = renderLatexFragment(arg.first)
                     val replacement = "√<span style=\"border-top:1px solid #334155;padding-top:1px;\">$expr</span>"
                     s = s.substring(0, idx) + replacement + s.substring(arg.second + 1)
                     continue
@@ -204,16 +209,22 @@ object NotebookMathRenderer {
             "<table style=\"display:inline-table;border-left:2px solid #334155;border-right:2px solid #334155;margin:0 4px;vertical-align:middle;\">$tableRows</table>"
         }
 
-        // Replace LaTeX macros and symbols
-        for ((macro, symbol) in GREEK_AND_OPERATOR_SYMBOLS) {
-            s = s.replace(macro, symbol)
-        }
-
-        // Clean leftover braces
+        // Clean leftover delimiter macros before symbol substitution so \le does not match \left
         s = s.replace("\\left(", "(").replace("\\right)", ")")
         s = s.replace("\\left[", "[").replace("\\right]", "]")
         s = s.replace("\\left\\{", "{").replace("\\right\\}", "}")
         s = s.replace("\\left.", "").replace("\\right.", "")
+
+        // Replace LaTeX macros and symbols (longest-first with non-letter boundary for alphabetic commands)
+        val orderedSymbols = GREEK_AND_OPERATOR_SYMBOLS.entries.sortedByDescending { it.key.length }
+        for ((macro, symbol) in orderedSymbols) {
+            val isWordMacro = macro.length > 1 && macro.substring(1).all { it.isLetter() }
+            if (isWordMacro) {
+                s = s.replace(Regex(Regex.escape(macro) + "(?![A-Za-z])"), Regex.escapeReplacement(symbol))
+            } else {
+                s = s.replace(macro, symbol)
+            }
+        }
 
         return s
     }
@@ -222,12 +233,14 @@ object NotebookMathRenderer {
      * Formats full HTML with MathJax CDN support for webviews and HTML export.
      */
     fun generateStandaloneMathJaxHtml(latex: String, isBlock: Boolean = true): String {
-        val mathDelim = if (isBlock) "$$$latex$$$" else "$$latex$"
+        val safeLatex = org.jormungandr.core.util.SecurityEscaper.escapeHtml(latex)
+        val mathDelim = if (isBlock) "$$$safeLatex$$$" else "$$safeLatex$"
         return """
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://cdn.jsdelivr.net 'unsafe-inline'; style-src 'unsafe-inline'; font-src https://cdn.jsdelivr.net data:;">
 <script>
 window.MathJax = {
   tex: {

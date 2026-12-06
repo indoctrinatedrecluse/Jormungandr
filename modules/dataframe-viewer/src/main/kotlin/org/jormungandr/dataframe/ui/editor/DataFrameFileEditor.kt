@@ -56,5 +56,7 @@ class DataFrameFileEditor(
 
     override fun getFile(): VirtualFile = virtualFile
 
-    override fun dispose() {}
+    override fun dispose() {
+        gridPanel.dispose()
+    }
 }

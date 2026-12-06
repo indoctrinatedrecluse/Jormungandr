@@ -76,21 +76,57 @@ class ArrowIpcTest {
     }
 
     @Test
-    fun testArrowFlightConnectorSimulatedStream() {
-        val endpoint = FlightEndpoint("127.0.0.1", 8815)
-        val ticket = FlightTicket(byteArrayOf(1, 2, 3), "test_ticket")
+    fun testArrowFlightConnectorLoopbackStreamAndErrorHandling() {
+        val sample = DataFrame(
+            name = "LoopbackFlight",
+            columns = listOf(
+                ColumnMetadata("sensor_id", "Long", DataTypeCategory.INTEGER, totalCount = 2),
+                ColumnMetadata("reading", "Double", DataTypeCategory.FLOAT, totalCount = 2)
+            ),
+            rows = listOf(
+                listOf(101L, 42.5),
+                listOf(102L, 43.1)
+            )
+        )
+        val payload = ArrowIpcStreamReader.writeIpcStream(sample)
 
-        var lastMetrics: FlightStreamMetrics? = null
-        val df = ArrowFlightConnector.fetchStream(endpoint, ticket) { metrics ->
-            lastMetrics = metrics
+        java.net.ServerSocket(0, 8, java.net.InetAddress.getLoopbackAddress()).use { server ->
+            val thread = Thread {
+                while (!server.isClosed) {
+                    try {
+                        server.accept().use { client ->
+                            client.getOutputStream().use { out ->
+                                out.write(payload)
+                                out.flush()
+                            }
+                        }
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            val endpoint = FlightEndpoint("127.0.0.1", server.localPort)
+            val ticket = FlightTicket(byteArrayOf(1, 2, 3), "test_ticket")
+            var lastMetrics: FlightStreamMetrics? = null
+            val df = ArrowFlightConnector.fetchStream(endpoint, ticket) { metrics ->
+                lastMetrics = metrics
+            }
+
+            assertEquals(2, df.rowCount)
+            assertEquals(2, df.columns.size)
+            assertNull(lastMetrics?.errorMessage)
+            assertTrue(lastMetrics?.isCompleted == true)
         }
 
-        assertNotNull(df)
-        assertTrue(df.rowCount > 0, "Simulated flight stream should yield rows")
-        assertEquals(4, df.columns.size)
-        assertNotNull(lastMetrics)
-        assertEquals(df.rowCount.toLong(), lastMetrics?.rowsStreamed)
-        assertTrue(lastMetrics?.isCompleted == true)
+        // Verify closed port reports an explicit error rather than synthesizing fake rows
+        val closedEndpoint = FlightEndpoint("127.0.0.1", 59999)
+        var errMetrics: FlightStreamMetrics? = null
+        val failedDf = ArrowFlightConnector.fetchStream(closedEndpoint, FlightTicket(byteArrayOf(1), "closed")) { metrics ->
+            errMetrics = metrics
+        }
+        assertTrue(failedDf.isEmpty)
+        assertNotNull(errMetrics?.errorMessage)
     }
 
     @Test
